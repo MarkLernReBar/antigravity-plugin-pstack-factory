@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { parseVerdictArtifacts } from '../scripts/gh-matrix-runner.mjs';
+import { parseVerdictArtifacts, runGithubMatrix } from '../scripts/gh-matrix-runner.mjs';
 import { validateOsVerdicts } from '../scripts/merge-queue.mjs';
 
 const PLATFORMS = ['linux', 'macos', 'windows'];
@@ -160,4 +160,91 @@ test('parseVerdictArtifacts catches mismatched or missing SHA and triggers valid
   } finally {
     fs.rmSync(artifactsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
+});
+
+async function withFakeGh(scriptBody, fn) {
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-fake-gh-'));
+  const ghPath = path.join(binDir, 'gh');
+  const prevPath = process.env.PATH || '';
+  try {
+    fs.writeFileSync(ghPath, `#!/usr/bin/env node\n${scriptBody}\n`, 'utf8');
+    fs.chmodSync(ghPath, 0o755);
+    process.env.PATH = `${binDir}${path.delimiter}${prevPath}`;
+    return await fn(binDir);
+  } finally {
+    process.env.PATH = prevPath;
+    fs.rmSync(binDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+}
+
+test('runGithubMatrix removes destDir when gh run download fails so stale PASS cannot leak', { skip: process.platform === 'win32' }, async () => {
+  const expectedSha = 'abcdef123456';
+  const script = `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const args = process.argv.slice(2);
+    if (args[0] === 'workflow' && args[1] === 'run') process.exit(0);
+    if (args[0] === 'run' && args[1] === 'list') {
+      console.log(JSON.stringify([{ databaseId: 9001, createdAt: new Date().toISOString(), status: 'completed', conclusion: 'failure' }]));
+      process.exit(0);
+    }
+    if (args[0] === 'run' && args[1] === 'view') {
+      console.log(JSON.stringify({ status: 'completed', conclusion: 'failure', url: 'https://example.invalid/9001' }));
+      process.exit(0);
+    }
+    if (args[0] === 'run' && args[1] === 'download') {
+      const name = args[args.indexOf('-n') + 1];
+      const dest = args[args.indexOf('-D') + 1];
+      const platform = name.split('-').pop();
+      fs.writeFileSync(path.join(dest, platform + '.json'), JSON.stringify({ sha: '${expectedSha}', status: 'PASS', exitCode: 0 }));
+      if (platform === 'windows') {
+        console.error('simulated download failure');
+        process.exit(1);
+      }
+      process.exit(0);
+    }
+    process.exit(1);
+  `;
+
+  await withFakeGh(script, async (repoDir) => {
+    const { runId, result } = await runGithubMatrix({
+      repoDir,
+      sha: expectedSha,
+      batchId: 'mq-dl-fail',
+      pushTempRef: false,
+      timeoutSeconds: 10,
+    });
+    assert.equal(runId, '9001');
+    assert.equal(result.linux.status, 'PASS');
+    assert.equal(result.macos.status, 'PASS');
+    assert.equal(result.windows.status, 'FAIL');
+    assert.match(result.windows.log, /Missing artifact/);
+    assert.match(result.windows.log, /simulated download failure/);
+  });
+});
+
+test('runGithubMatrix throws timeout error with runId, workflow, and timeoutSeconds when poll never completes', { skip: process.platform === 'win32' }, async () => {
+  const script = `
+    const args = process.argv.slice(2);
+    if (args[0] === 'workflow' && args[1] === 'run') process.exit(0);
+    if (args[0] === 'run' && args[1] === 'list') {
+      console.log(JSON.stringify([{ databaseId: 7777, createdAt: new Date().toISOString(), status: 'in_progress', conclusion: '' }]));
+      process.exit(0);
+    }
+    process.exit(1);
+  `;
+
+  await withFakeGh(script, async (repoDir) => {
+    await assert.rejects(
+      () => runGithubMatrix({
+        repoDir,
+        sha: '123456abcdef',
+        batchId: 'mq-timeout',
+        workflow: 'custom-matrix.yml',
+        pushTempRef: false,
+        timeoutSeconds: 0,
+      }),
+      /7777.*custom-matrix\.yml.*0s/
+    );
+  });
 });

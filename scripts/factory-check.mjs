@@ -119,6 +119,7 @@ export function runFactorySelfCheck({
     'scripts/common.mjs',
     'scripts/task-pipeline.mjs',
     'scripts/merge-queue.mjs',
+    'scripts/gh-matrix-runner.mjs',
     'scripts/skill-ab.mjs',
     'templates/merge-queue-matrix.yml',
     'templates/pre-push-no-direct-main.sh',

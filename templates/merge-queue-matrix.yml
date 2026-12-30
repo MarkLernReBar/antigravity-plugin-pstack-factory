@@ -1,9 +1,6 @@
 name: pstack Factory Merge Queue Matrix
 
 on:
-  push:
-    branches:
-      - 'mq/batch-*'
   workflow_dispatch:
     inputs:
       commit_sha:

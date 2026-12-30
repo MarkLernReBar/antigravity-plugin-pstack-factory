@@ -44,7 +44,7 @@ node ~/.gemini/config/plugins/pstack-factory/scripts/merge-queue.mjs enqueue \
 Choose the OS runner mode matching your environment:
 
 - **GitHub Actions cross-OS matrix (recommended for real Linux + macOS + Windows):**
-  Ensure `.github/workflows/merge-queue-matrix.yml` (copied from `../../templates/merge-queue-matrix.yml`) is committed. Dispatch the integration branch `mq/batch-<id>` via `gh workflow run`, wait for all 3 matrix jobs (`linux`, `macos`, `windows`), download their `.mq-verdict/<platform>.json` artifacts, and feed them to `merge-queue.mjs process --runner-cmd <bridge-script>`.
+  Ensure `.github/workflows/merge-queue-matrix.yml` (copied from `../../templates/merge-queue-matrix.yml`) is committed, then pass `--runner-cmd "node ~/.gemini/config/plugins/pstack-factory/scripts/gh-matrix-runner.mjs --repo ."` to `merge-queue.mjs process`. The bridge pushes a temporary `mq/batch-<id>` ref, dispatches `workflow_dispatch`, waits for all 3 matrix jobs (`linux`, `macos`, `windows`), downloads `.mq-verdict/<platform>.json` artifacts, deletes the temporary ref, and prints the JSON verdicts.
 - **Custom runner command (local + Docker Linux + remote Windows SSH/CI):**
   Pass `--runner-cmd "<cmd>"`. `merge-queue.mjs` passes `--sha <integration-sha> --worktree <path> --batch-id <id>` and reads a JSON object on stdout:
   ```json

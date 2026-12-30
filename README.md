@@ -47,12 +47,14 @@ Open **pstack Factory** from the Antigravity side pane **+** menu, the left side
 - **Enforcement scripts (`scripts/`):**
   - `task-pipeline.mjs` — Enforces 4 distinct models, zero self-review, isolated worktrees, blind review packets, and SHA-256 signed admission tickets.
   - `merge-queue.mjs` — Enforces admission verification, max batch size 3, exact-SHA cross-OS verdicts, recursive binary-split bisection, atomic `main` fast-forwards, and append-only TSV logging.
+  - `gh-matrix-runner.mjs` — Pushes a temporary `mq/batch-<id>` ref, dispatches `.github/workflows/merge-queue-matrix.yml`, waits for Linux/macOS/Windows verdicts, deletes the temporary ref, and prints the verdict JSON for `merge-queue.mjs`.
   - `skill-ab.mjs` — Lints skill frontmatter and the 24 KB limit, blocks blinding leakage words, randomizes A/B sandboxes, and adjudicates `SHIP` vs `DROP`.
   - `factory-check.mjs` — Verifies manifest schema, relative links, and all 22 required `pstack` skills.
 - **MCP Server (`src/mcp-server.ts` -> `dist/mcp-server.mjs`):**
   - Model tools (5): `factory_open`, `factory_status`, `factory_init_task`, `factory_enqueue`, `factory_skill_ab_check`.
   - App-only UI RPCs (9): `app_get_state`, `app_add_repo`, `app_remove_repo`, `app_init_queue`, `app_install_templates`, `app_enqueue_task`, `app_validate_seats`, `app_check_blinding`, `app_create_demo`.
 - **Templates (`templates/`):** `merge-queue-matrix.yml` (Linux/macOS/Windows exact-SHA verification) and `pre-push-no-direct-main.sh` (blocks direct pushes to `main` without a verified 3-OS receipt).
+- **CI Workflow (`.github/workflows/merge-queue-matrix.yml`):** Verifies `main` pushes and `workflow_dispatch` merge-queue batches across Linux, macOS, and Windows at the exact commit SHA.
 
 ## Verify locally
 

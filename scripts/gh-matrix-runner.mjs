@@ -163,15 +163,23 @@ export async function runGithubMatrix({
     }
 
     // Poll until completed
+    let completed = false;
     const pollDeadline = Date.now() + timeoutSeconds * 1000;
     while (Date.now() < pollDeadline) {
       const view = JSON.parse(
         runGh(absRepo, ['run', 'view', runId, '--json', 'status,conclusion,url'])
       );
       if (view.status === 'completed') {
+        completed = true;
         break;
       }
       await sleep(5000);
+    }
+
+    if (!completed) {
+      throw new Error(
+        `Timed out waiting for workflow run ${runId} (${workflow}) after ${timeoutSeconds}s.`
+      );
     }
 
     const tmpArtifacts = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-gh-verdicts-'));
@@ -184,6 +192,7 @@ export async function runGithubMatrix({
         try {
           runGh(absRepo, ['run', 'download', runId, '-n', artifactName, '-D', destDir]);
         } catch (err) {
+          fs.rmSync(destDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
           downloadErrors[platform] = err.message;
         }
       }

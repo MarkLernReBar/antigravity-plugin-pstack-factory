@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - 'mq/batch-*'
   workflow_dispatch:
     inputs:
       commit_sha:
