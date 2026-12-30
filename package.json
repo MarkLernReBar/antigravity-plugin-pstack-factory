@@ -16,7 +16,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
-    "test": "node --test tests/factory.test.mjs && tsx --test tests/mcp.test.ts"
+    "test": "node --test tests/factory.test.mjs tests/gh-matrix-runner.test.mjs && tsx --test tests/mcp.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

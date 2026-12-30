@@ -27,6 +27,73 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function parseVerdictArtifacts({ artifactsDir, safeBatch, expectedSha, runId = '' }) {
+  const result = {};
+  const batchLabel = safeBatch || 'unknown';
+  const runSuffix = runId ? ` on run ${runId}` : '';
+
+  for (const platform of PLATFORMS) {
+    const artifactName = `mq-verdict-${batchLabel}-${platform}`;
+    const verdictPath = path.join(artifactsDir, platform, `${platform}.json`);
+
+    if (!fs.existsSync(verdictPath)) {
+      result[platform] = {
+        status: 'FAIL',
+        sha: expectedSha,
+        exitCode: 1,
+        log: `Missing artifact ${artifactName}${runSuffix}: ${verdictPath} not found`,
+      };
+      continue;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(verdictPath, 'utf8'));
+    } catch (err) {
+      result[platform] = {
+        status: 'FAIL',
+        sha: expectedSha,
+        exitCode: 1,
+        log: `Invalid JSON in artifact ${artifactName}${runSuffix}: ${err.message}`,
+      };
+      continue;
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      result[platform] = {
+        status: 'FAIL',
+        sha: expectedSha,
+        exitCode: 1,
+        log: `Invalid JSON verdict object in artifact ${artifactName}${runSuffix}`,
+      };
+      continue;
+    }
+
+    if (parsed.sha !== expectedSha) {
+      result[platform] = {
+        status: 'FAIL',
+        sha: parsed.sha || 'missing',
+        exitCode: 1,
+        log: `SHA mismatch on ${platform}${runSuffix}: expected ${expectedSha}, got ${parsed.sha || 'missing'}`,
+      };
+      continue;
+    }
+
+    const status = parsed.status ?? 'FAIL';
+    const exitCode = Number(parsed.exitCode ?? (status === 'PASS' ? 0 : 1));
+    result[platform] = {
+      status,
+      sha: parsed.sha,
+      exitCode,
+      log: runId
+        ? `GitHub Actions run ${runId} (${platform}, exit ${exitCode})`
+        : `Verdict artifact ${artifactName} (${platform}, exit ${exitCode})`,
+    };
+  }
+
+  return result;
+}
+
 export async function runGithubMatrix({
   repoDir,
   sha,
@@ -109,28 +176,26 @@ export async function runGithubMatrix({
 
     const tmpArtifacts = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-gh-verdicts-'));
     try {
-      const result = {};
+      const downloadErrors = {};
       for (const platform of PLATFORMS) {
         const artifactName = `mq-verdict-${safeBatch}-${platform}`;
         const destDir = path.join(tmpArtifacts, platform);
         fs.mkdirSync(destDir, { recursive: true });
         try {
           runGh(absRepo, ['run', 'download', runId, '-n', artifactName, '-D', destDir]);
-          const verdictPath = path.join(destDir, `${platform}.json`);
-          const parsed = JSON.parse(fs.readFileSync(verdictPath, 'utf8'));
-          result[platform] = {
-            status: parsed.status,
-            sha: parsed.sha,
-            exitCode: parsed.exitCode,
-            log: `GitHub Actions run ${runId} (${platform}, exit ${parsed.exitCode})`,
-          };
         } catch (err) {
-          result[platform] = {
-            status: 'FAIL',
-            sha,
-            exitCode: 1,
-            log: `Missing artifact ${artifactName} on run ${runId}: ${err.message}`,
-          };
+          downloadErrors[platform] = err.message;
+        }
+      }
+      const result = parseVerdictArtifacts({
+        artifactsDir: tmpArtifacts,
+        safeBatch,
+        expectedSha: sha,
+        runId,
+      });
+      for (const [platform, errMsg] of Object.entries(downloadErrors)) {
+        if (result[platform]?.status === 'FAIL') {
+          result[platform].log = `${result[platform].log}: ${errMsg}`;
         }
       }
       return { runId, result };
