@@ -26,6 +26,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
   const evictedCount = repo?.counts.evictedCommits ?? 0;
   const shippedSkills = repo?.counts.shippedSkills ?? 0;
   const droppedSkills = repo?.counts.droppedSkills ?? 0;
+  const mainBranch = repo?.queue.mainBranch || "main";
   const mainSha = repo?.mainSha || "HEAD";
   const dpCount = repo?.principles.length ?? 0;
   const goalCount = repo?.goals.length ?? 0;
@@ -34,10 +35,15 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
   const latestRejected = repo?.queue.rejected[0] ?? null;
 
   const osState = (platform: "linux" | "macos" | "windows") => {
-    if (latestRejected?.failedPlatforms.some((f) => f.platform === platform)) {
+    const rejectedMatch = latestRejected?.failedPlatforms.some((f) => f.platform === platform) ?? false;
+    const landedPass = latestBatch?.osResults?.[platform]?.status === "PASS";
+    const rejectedTs = latestRejected?.rejectedAt ? Date.parse(latestRejected.rejectedAt) : -1;
+    const landedTs = latestBatch?.landedAt ? Date.parse(latestBatch.landedAt) : -1;
+
+    if (rejectedMatch && (!landedPass || rejectedTs > landedTs)) {
       return { text: "EVICT", cls: "err", fill: "var(--sig-err)" };
     }
-    if (latestBatch?.osResults?.[platform]?.status === "PASS") {
+    if (landedPass) {
       return { text: "PASS", cls: "ok", fill: "var(--sig-ok)" };
     }
     return { text: "IDLE", cls: "", fill: "var(--fg-faint)" };
@@ -46,6 +52,22 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
   const linuxS = osState("linux");
   const macosS = osState("macos");
   const winS = osState("windows");
+
+  const nodeInteractive = (node: NodeFocus, targetTab: FactoryTab, label: string) => ({
+    className: "pf-node",
+    role: "button" as const,
+    tabIndex: 0,
+    "aria-label": label,
+    onMouseEnter: () => setFocus(node),
+    onFocus: () => setFocus(node),
+    onClick: () => onSelectTab(targetTab),
+    onKeyDown: (e: React.KeyboardEvent<SVGGElement>) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        onSelectTab(targetTab);
+      }
+    },
+  });
 
   const inspectorCopy: Record<NodeFocus, { title: string; detail: string; tab: FactoryTab; cta: string }> = {
     engines: {
@@ -62,7 +84,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
     },
     "merge-queue": {
       title: "Merge Queue (No PRs)",
-      detail: `Only way into main. Batches of 3 or fewer (${pendingCount}/3 pending, ${evictedCount} evicted, ${landedCount} landed).`,
+      detail: `Only way into ${mainBranch}. Batches of 3 or fewer (${pendingCount}/3 pending, ${evictedCount} evicted, ${landedCount} landed).`,
       tab: "queue",
       cta: "Open Queue",
     },
@@ -73,9 +95,9 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
       cta: "View OS Receipts",
     },
     main: {
-      title: `Protected main (${mainSha})`,
+      title: `Protected ${mainBranch} (${mainSha})`,
       detail: repo?.hasPrePushHook
-        ? "Direct pushes blocked by pre-push hook; fast-forward requires a verified 3-OS receipt."
+        ? `Direct pushes to ${mainBranch} blocked by signed pre-push hook; fast-forward requires a verified 3-OS receipt.`
         : "Install the pre-push hook in Merge Queue to enforce receipt-only landings.",
       tab: "queue",
       cta: "Check Guardrails",
@@ -145,7 +167,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </text>
 
           {/* Coordinator */}
-          <g className="pf-node" onMouseEnter={() => setFocus("engines")} onClick={() => onSelectTab("skills")}>
+          <g {...nodeInteractive("engines", "tasks", `Coordinator workstream: ${coordCount} tasks`)}>
             <rect className="pf-node-box" x="26" y="42" width="214" height="46" rx="7" fill="var(--bg-surface)" stroke={focus === "engines" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <rect x="26" y="49" width="3" height="32" rx="1.5" fill="var(--ws-coord)" />
             <text x="40" y="61" fontSize="12.5" fontWeight="600" fill="var(--fg)">Coordinator</text>
@@ -154,7 +176,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </g>
 
           {/* Feature Engine */}
-          <g className="pf-node" onMouseEnter={() => setFocus("engines")} onClick={() => onSelectTab("tasks")}>
+          <g {...nodeInteractive("engines", "tasks", `Feature Engine: ${featCount} tasks`)}>
             <rect className="pf-node-box" x="26" y="98" width="214" height="46" rx="7" fill="var(--bg-surface)" stroke={focus === "engines" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <rect x="26" y="105" width="3" height="32" rx="1.5" fill="var(--ws-feature)" />
             <text x="40" y="117" fontSize="12.5" fontWeight="600" fill="var(--fg)">Feature Engine</text>
@@ -163,7 +185,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </g>
 
           {/* Performance Engine */}
-          <g className="pf-node" onMouseEnter={() => setFocus("engines")} onClick={() => onSelectTab("tasks")}>
+          <g {...nodeInteractive("engines", "tasks", `Performance Engine: ${perfCount} tasks`)}>
             <rect className="pf-node-box" x="26" y="154" width="214" height="46" rx="7" fill="var(--bg-surface)" stroke={focus === "engines" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <rect x="26" y="161" width="3" height="32" rx="1.5" fill="var(--ws-perf)" />
             <text x="40" y="173" fontSize="12.5" fontWeight="600" fill="var(--fg)">Performance Engine</text>
@@ -182,13 +204,13 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </text>
 
           {/* Task node */}
-          <g className="pf-node" onMouseEnter={() => setFocus("task-gate")} onClick={() => onSelectTab("tasks")}>
+          <g {...nodeInteractive("task-gate", "tasks", "Open Blind 2x2 Task Gate")}>
             <rect className="pf-node-box" x="26" y="276" width="72" height="40" rx="6" fill="var(--bg-subtle)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <text x="62" y="300" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fg)">task</text>
           </g>
 
           {/* Builder A */}
-          <g className="pf-node" onMouseEnter={() => setFocus("task-gate")} onClick={() => onSelectTab("tasks")}>
+          <g {...nodeInteractive("task-gate", "tasks", "Builder A isolated clone")}>
             <rect className="pf-node-box" x="138" y="244" width="128" height="38" rx="6" fill="var(--bg-surface)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <circle cx="152" cy="263" r="3" fill="var(--ws-feature)" />
             <text x="162" y="267" fontSize="12" fontWeight="600" fill="var(--fg)">Builder A</text>
@@ -201,7 +223,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </text>
 
           {/* Builder B */}
-          <g className="pf-node" onMouseEnter={() => setFocus("task-gate")} onClick={() => onSelectTab("tasks")}>
+          <g {...nodeInteractive("task-gate", "tasks", "Builder B isolated clone")}>
             <rect className="pf-node-box" x="138" y="324" width="128" height="38" rx="6" fill="var(--bg-surface)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <circle cx="152" cy="343" r="3" fill="var(--ws-feature)" />
             <text x="162" y="347" fontSize="12" fontWeight="600" fill="var(--fg)">Builder B</text>
@@ -212,14 +234,14 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           <path d="M 98 302 L 134 341" fill="none" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
 
           {/* Reviewer 1 */}
-          <g className="pf-node" onMouseEnter={() => setFocus("task-gate")} onClick={() => onSelectTab("tasks")}>
+          <g {...nodeInteractive("task-gate", "tasks", "Reviewer 1 independent review")}>
             <rect className="pf-node-box" x="334" y="244" width="132" height="38" rx="6" fill="var(--bg-surface)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <circle cx="348" cy="263" r="3" fill="var(--ws-perf)" />
             <text x="358" y="267" fontSize="12" fontWeight="600" fill="var(--fg)">Reviewer 1</text>
           </g>
 
           {/* Reviewer 2 */}
-          <g className="pf-node" onMouseEnter={() => setFocus("task-gate")} onClick={() => onSelectTab("tasks")}>
+          <g {...nodeInteractive("task-gate", "tasks", "Reviewer 2 independent review")}>
             <rect className="pf-node-box" x="334" y="324" width="132" height="38" rx="6" fill="var(--bg-surface)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <circle cx="348" cy="343" r="3" fill="var(--ws-perf)" />
             <text x="358" y="347" fontSize="12" fontWeight="600" fill="var(--fg)">Reviewer 2</text>
@@ -240,14 +262,14 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           <path d="M 466 343 C 496 343, 502 316, 522 306" fill="none" stroke={wireStroke(focus === "task-gate" || focus === "merge-queue")} strokeWidth={wireWidth(focus === "merge-queue")} markerEnd="url(#pf-head)" />
 
           {/* Merge Queue */}
-          <g className="pf-node" onMouseEnter={() => setFocus("merge-queue")} onClick={() => onSelectTab("queue")}>
+          <g {...nodeInteractive("merge-queue", "queue", `Merge Queue: ${pendingCount} queued, ${evictedCount} evicted`)}>
             <rect className="pf-node-box" x="526" y="220" width="164" height="114" rx="9" fill="var(--bg-surface)" stroke={focus === "merge-queue" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.5" />
             <rect x="526" y="220" width="164" height="3" rx="1.5" fill="var(--ws-queue)" />
             <text x="608" y="246" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--fg)">
               merge queue
             </text>
             <text x="608" y="266" textAnchor="middle" fontSize="10.5" fill="var(--fg-muted)">
-              only way into main · no PRs
+              only way into {mainBranch} · no PRs
             </text>
             <text x="608" y="282" textAnchor="middle" fontSize="10.5" fill="var(--fg-muted)">
               batches of 3 or less
@@ -258,7 +280,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
             </text>
           </g>
 
-          {/* Cross-OS Matrix (widened to 148px so status never collides with Windows) */}
+          {/* Cross-OS Matrix */}
           {(
             [
               { y: 204, label: "Linux", state: linuxS },
@@ -266,7 +288,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
               { y: 312, label: "Windows", state: winS },
             ] as const
           ).map((os) => (
-            <g key={os.label} className="pf-node" onMouseEnter={() => setFocus("cross-os")} onClick={() => onSelectTab("queue")}>
+            <g key={os.label} {...nodeInteractive("cross-os", "queue", `${os.label} status: ${os.state.text}`)}>
               <rect className="pf-node-box" x="746" y={os.y} width="148" height="40" rx="6" fill="var(--bg-surface)" stroke={focus === "cross-os" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
               <circle cx="760" cy={os.y + 20} r="3" fill={os.state.fill} />
               <text x="770" y={os.y + 24} fontSize="12" fontWeight="600" fill="var(--fg)">{os.label}</text>
@@ -303,9 +325,9 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </text>
 
           {/* main node */}
-          <g className="pf-node" onMouseEnter={() => setFocus("main")} onClick={() => onSelectTab("queue")}>
+          <g {...nodeInteractive("main", "queue", `Protected ${mainBranch} at ${mainSha}`)}>
             <rect className="pf-node-box" x="944" y="254" width="96" height="48" rx="7" fill="var(--bg-surface)" stroke={focus === "main" ? "var(--fg)" : "var(--sig-ok-line)"} strokeWidth="1.5" />
-            <text x="992" y="274" textAnchor="middle" fontSize="12.5" fontWeight="600" fill="var(--fg)">main</text>
+            <text x="992" y="274" textAnchor="middle" fontSize="12.5" fontWeight="600" fill="var(--fg)">{mainBranch}</text>
             <text x="992" y="291" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--sig-ok)">
               {mainSha}
             </text>
@@ -316,8 +338,8 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           <path d="M 894 278 L 940 278" fill="none" stroke={wireStroke(focus === "main")} strokeWidth={wireWidth(focus === "main")} markerEnd="url(#pf-head)" />
           <path d="M 894 332 C 918 328, 924 294, 940 286" fill="none" stroke={wireStroke(focus === "main")} strokeWidth={wireWidth(focus === "main")} markerEnd="url(#pf-head)" />
 
-          {/* Bottom-right: Self-improving skill loop with explicit branch arrows */}
-          <g className="pf-node" onMouseEnter={() => setFocus("skills-ab")} onClick={() => onSelectTab("skills")}>
+          {/* Bottom-right: Self-improving skill loop */}
+          <g {...nodeInteractive("skills-ab", "skills", `Skills and blind A/B loop: ${shippedSkills} shipped, ${droppedSkills} dropped`)}>
             <rect
               className="pf-node-box"
               x="526"
@@ -331,7 +353,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
             />
 
             <rect x="540" y="412" width="206" height="38" rx="5" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1" />
-            <text x="550" y="428" fontSize="11.5" fontWeight="600" fill="var(--fg)">skills = judgement</text>
+            <text x="550" y="428" fontSize="11.5" fontWeight="600" fill="var(--fg)">skills = judgment</text>
             <text x="550" y="443" fontSize="9.8" fill="var(--fg-muted)">principles · goals · research</text>
 
             <rect x="540" y="460" width="206" height="38" rx="5" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1" />
@@ -350,7 +372,6 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
             <rect x="884" y="420" width="142" height="26" rx="5" fill="var(--bg-surface)" stroke="var(--ws-queue)" strokeWidth="1.2" />
             <text x="955" y="437" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--fg)">blind A/B test</text>
 
-            {/* Explicit elbow arrows from blind A/B test -> ship / drop */}
             <path d="M 936 446 L 936 458 L 830 458 L 830 470" fill="none" stroke="var(--sig-ok)" strokeWidth="1.3" markerEnd="url(#pf-head-ok)" />
             <path d="M 974 446 L 974 470" fill="none" stroke="var(--sig-err)" strokeWidth="1.3" markerEnd="url(#pf-head-err)" />
 
@@ -367,7 +388,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
         </svg>
       </div>
 
-      {/* Narrow side-pane viewport (< 620px): vertical schematic with zero horizontal clipping */}
+      {/* Narrow side-pane viewport (<= 760px): vertical schematic with zero horizontal clipping */}
       <div className="pf-schematic-compact">
         <button className="pf-compact-stage" onClick={() => onSelectTab("tasks")}>
           <div className="pf-row">
@@ -401,14 +422,14 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
 
         <button className="pf-compact-stage" onClick={() => onSelectTab("queue")}>
           <div className="pf-row">
-            <span className="pf-mono pf-faint">03 · MERGE QUEUE → main@{mainSha}</span>
+            <span className="pf-mono pf-faint">03 · MERGE QUEUE → {mainBranch}@{mainSha}</span>
             <span className="pf-mono">{pendingCount}/3 · {evictedCount} evicted</span>
           </div>
           <div className="pf-compact-chips">
             <span className={`pf-tag ${linuxS.cls}`}>Linux {linuxS.text}</span>
             <span className={`pf-tag ${macosS.cls}`}>macOS {macosS.text}</span>
             <span className={`pf-tag ${winS.cls}`}>Windows {winS.text}</span>
-            <span className="pf-tag ok">main ({landedCount})</span>
+            <span className="pf-tag ok">{mainBranch} ({landedCount})</span>
           </div>
         </button>
 
@@ -416,7 +437,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
 
         <button className="pf-compact-stage" onClick={() => onSelectTab("skills")}>
           <div className="pf-row">
-            <span className="pf-mono pf-faint">04 · SKILLS = JUDGEMENT · CODE = RULES</span>
+            <span className="pf-mono pf-faint">04 · SKILLS = JUDGMENT · CODE = RULES</span>
             <span className="pf-mono pf-muted">{dpCount} DP · {goalCount} goals</span>
           </div>
           <div className="pf-compact-chips">

@@ -2,15 +2,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import {
   appendDecisionRow,
+  computeRepoId,
+  detectDefaultBranch,
   ensureFactoryDir,
+  expandTilde,
+  hmacSha256Hex,
   isCliEntry,
   parseCliArgs,
   readJson,
   requireFlag,
   runGit,
+  withFileLock,
+  withFileLockSync,
   writeJsonAtomic,
 } from './common.mjs';
 import { verifyAdmissionTicket } from './task-pipeline.mjs';
@@ -19,26 +25,45 @@ export const MAX_BATCH_SIZE = 3;
 export const REQUIRED_PLATFORMS = ['linux', 'macos', 'windows'];
 
 function queueDirFor(repoDir) {
-  return path.join(path.resolve(repoDir), '.pstack-factory', 'queue');
+  return path.join(path.resolve(expandTilde(repoDir)), '.pstack-factory', 'queue');
 }
 
 function stateFileFor(repoDir) {
   return path.join(queueDirFor(repoDir), 'state.json');
 }
 
-export function initQueue({ repoDir, mainBranch = 'main' }) {
-  const absRepo = path.resolve(repoDir);
+function stateLockFor(repoDir) {
+  return path.join(queueDirFor(repoDir), 'state.lock');
+}
+
+function processLockFor(repoDir) {
+  return path.join(queueDirFor(repoDir), 'process.lock');
+}
+
+export function buildReceiptDigest(receiptBody) {
+  const { digest: _ignored, ...payload } = receiptBody;
+  return hmacSha256Hex(payload);
+}
+
+function ensureQueueStateUnlocked(absRepo, mainBranch = null) {
   ensureFactoryDir(absRepo);
   const statePath = stateFileFor(absRepo);
   fs.mkdirSync(path.join(queueDirFor(absRepo), 'receipts'), { recursive: true });
   if (fs.existsSync(statePath)) {
-    return readJson(statePath);
+    const existing = readJson(statePath);
+    if (!Array.isArray(existing.inFlight)) existing.inFlight = [];
+    if (!Array.isArray(existing.pending)) existing.pending = [];
+    if (!Array.isArray(existing.landed)) existing.landed = [];
+    if (!Array.isArray(existing.rejected)) existing.rejected = [];
+    return existing;
   }
+  const resolvedBranch = mainBranch || detectDefaultBranch(absRepo);
   const state = {
-    version: 1,
-    mainBranch,
+    version: 2,
+    mainBranch: resolvedBranch,
     maxBatchSize: MAX_BATCH_SIZE,
     pending: [],
+    inFlight: [],
     landed: [],
     rejected: [],
     batchesRun: 0,
@@ -47,39 +72,86 @@ export function initQueue({ repoDir, mainBranch = 'main' }) {
   return state;
 }
 
+export function initQueue({ repoDir, mainBranch = null }) {
+  const absRepo = path.resolve(expandTilde(repoDir));
+  return withFileLockSync(stateLockFor(absRepo), () => ensureQueueStateUnlocked(absRepo, mainBranch));
+}
+
 export function enqueueCommit({ repoDir, admissionPath }) {
-  const absRepo = path.resolve(repoDir);
-  const state = initQueue({ repoDir: absRepo });
-  const ticket = readJson(admissionPath);
+  const absRepo = path.resolve(expandTilde(repoDir));
+  const absAdmission = path.resolve(expandTilde(admissionPath));
+  const ticket = readJson(absAdmission);
 
   verifyAdmissionTicket(ticket, absRepo);
 
-  const duplicate = state.pending.find(
-    (item) => item.taskId === ticket.taskId || item.commitSha === ticket.commitSha
-  );
-  if (duplicate) {
-    throw new Error(`Commit ${ticket.commitSha} (task ${ticket.taskId}) is already queued.`);
-  }
+  const commitShas =
+    Array.isArray(ticket.commitShas) && ticket.commitShas.length > 0
+      ? ticket.commitShas
+      : [ticket.commitSha];
 
-  const item = {
-    taskId: ticket.taskId,
-    engine: ticket.engine,
-    commitSha: ticket.commitSha,
-    patchId: ticket.patchId,
-    admissionPath: path.resolve(admissionPath),
-    enqueuedAt: new Date().toISOString(),
-  };
+  const item = withFileLockSync(stateLockFor(absRepo), () => {
+    const state = ensureQueueStateUnlocked(absRepo);
 
-  state.pending.push(item);
-  writeJsonAtomic(stateFileFor(absRepo), state);
+    const activeItems = [...state.pending, ...state.inFlight];
+    const activeDup = activeItems.find(
+      (x) =>
+        x.taskId === ticket.taskId ||
+        x.commitSha === ticket.commitSha ||
+        (ticket.rangePatchId && x.rangePatchId === ticket.rangePatchId)
+    );
+    if (activeDup) {
+      throw new Error(`Commit ${ticket.commitSha} (task ${ticket.taskId}) is already queued or in flight.`);
+    }
+
+    const landedDup = state.landed.find((batch) =>
+      (batch.commits || []).some(
+        (c) =>
+          c.taskId === ticket.taskId ||
+          c.sourceSha === ticket.commitSha ||
+          (ticket.rangePatchId && c.rangePatchId === ticket.rangePatchId)
+      )
+    );
+    if (landedDup) {
+      throw new Error(
+        `Ticket replay blocked: task ${ticket.taskId} (${ticket.commitSha.slice(0, 10)}) already landed in ${landedDup.batchId}.`
+      );
+    }
+
+    const rejectedDup = state.rejected.find(
+      (r) =>
+        r.commitSha === ticket.commitSha ||
+        (ticket.rangePatchId && r.rangePatchId === ticket.rangePatchId)
+    );
+    if (rejectedDup) {
+      throw new Error(
+        `Ticket replay blocked: commit ${ticket.commitSha.slice(0, 10)} was already evicted in ${rejectedDup.batchId}. Produce a fresh fix through task-pipeline before re-enqueuing.`
+      );
+    }
+
+    const queued = {
+      taskId: ticket.taskId,
+      engine: ticket.engine,
+      commitSha: ticket.commitSha,
+      commitShas,
+      patchId: ticket.patchId,
+      rangePatchId: ticket.rangePatchId,
+      admissionPath: absAdmission,
+      enqueuedAt: new Date().toISOString(),
+    };
+
+    state.pending.push(queued);
+    writeJsonAtomic(stateFileFor(absRepo), state);
+    return { queued, queueDepth: state.pending.length };
+  });
+
   appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
     phase: 'mq-enqueue',
-    decision: `Queued ${item.taskId} (${item.engine})`,
-    why: 'Passed blind 2x2 4-model review',
-    evidence: `sha=${item.commitSha.slice(0, 10)}`,
-    result: `queue_depth=${state.pending.length}`,
+    decision: `Queued ${item.queued.taskId} (${item.queued.engine})`,
+    why: 'Passed blind 2x2 4-model review with authenticated ticket',
+    evidence: `sha=${item.queued.commitSha.slice(0, 10)} commits=${commitShas.length}`,
+    result: `queue_depth=${item.queueDepth}`,
   });
-  return item;
+  return item.queued;
 }
 
 export function validateOsVerdicts(osResults, expectedSha) {
@@ -94,12 +166,20 @@ export function validateOsVerdicts(osResults, expectedSha) {
         `OS verdict SHA mismatch on ${platform}: expected ${expectedSha}, got ${entry.sha}.`
       );
     }
-    if (entry.status !== 'PASS') {
+
+    const hasExitCode = entry.exitCode !== undefined && entry.exitCode !== null;
+    const exitCodeNum = hasExitCode ? Number(entry.exitCode) : entry.status === 'PASS' ? 0 : 1;
+    const exitCodeOk = Number.isInteger(exitCodeNum) && exitCodeNum === 0;
+
+    if (entry.status !== 'PASS' || !exitCodeOk) {
       failedPlatforms.push({
         platform,
-        status: entry.status,
-        exitCode: entry.exitCode ?? 1,
-        log: entry.log || '',
+        status: 'FAIL',
+        exitCode: Number.isInteger(exitCodeNum) && exitCodeNum !== 0 ? exitCodeNum : 1,
+        log:
+          entry.status === 'PASS' && !exitCodeOk
+            ? `Contradictory verdict on ${platform}: status PASS with exitCode=${entry.exitCode}`
+            : entry.log || '',
       });
     }
   }
@@ -123,8 +203,14 @@ function buildIntegrationBatch(repoDir, mainBranch, items, batchId) {
   const applied = [];
   try {
     for (const item of items) {
+      const shas =
+        Array.isArray(item.commitShas) && item.commitShas.length > 0
+          ? item.commitShas
+          : [item.commitSha];
       try {
-        runGit(worktreeDir, ['cherry-pick', item.commitSha]);
+        for (const sha of shas) {
+          runGit(worktreeDir, ['cherry-pick', sha]);
+        }
         applied.push(item);
       } catch (err) {
         try {
@@ -154,8 +240,26 @@ function cleanupWorktree(repoDir, worktreeDir) {
   try {
     runGit(repoDir, ['worktree', 'remove', '--force', worktreeDir]);
   } catch {
-    fs.rmSync(worktreeDir, { recursive: true, force: true });
+    fs.rmSync(worktreeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
+}
+
+function assertMainCleanIfCheckedOut(absRepo, mainBranch) {
+  let headBranch = '';
+  try {
+    headBranch = runGit(absRepo, ['symbolic-ref', '--short', 'HEAD']);
+  } catch {
+    headBranch = '';
+  }
+  if (headBranch === mainBranch) {
+    const dirty = runGit(absRepo, ['status', '--porcelain', '--', '.', ':!.pstack-factory']);
+    if (dirty) {
+      throw new Error(
+        `Cannot fast-forward checked-out ${mainBranch}: working tree has uncommitted changes.`
+      );
+    }
+  }
+  return headBranch;
 }
 
 function fastForwardMain(repoDir, mainBranch, expectedOldSha, newSha) {
@@ -167,20 +271,8 @@ function fastForwardMain(repoDir, mainBranch, expectedOldSha, newSha) {
     );
   }
 
-  let headBranch = '';
-  try {
-    headBranch = runGit(absRepo, ['symbolic-ref', '--short', 'HEAD']);
-  } catch {
-    headBranch = '';
-  }
-
+  const headBranch = assertMainCleanIfCheckedOut(absRepo, mainBranch);
   if (headBranch === mainBranch) {
-    const dirty = runGit(absRepo, ['status', '--porcelain', '--', '.', ':!.pstack-factory']);
-    if (dirty) {
-      throw new Error(
-        `Cannot fast-forward checked-out ${mainBranch}: working tree has uncommitted changes.`
-      );
-    }
     runGit(absRepo, ['merge', '--ff-only', newSha]);
   } else {
     runGit(absRepo, ['update-ref', `refs/heads/${mainBranch}`, newSha, expectedOldSha]);
@@ -188,9 +280,30 @@ function fastForwardMain(repoDir, mainBranch, expectedOldSha, newSha) {
 
   const verifiedMain = runGit(absRepo, ['rev-parse', mainBranch]);
   if (verifiedMain !== newSha) {
-    throw new Error(`Post-landing verification failed: main is ${verifiedMain}, expected ${newSha}.`);
+    throw new Error(
+      `Post-landing verification failed: ${mainBranch} is ${verifiedMain}, expected ${newSha}.`
+    );
   }
   return verifiedMain;
+}
+
+function makeArgvRunner(runnerBin, runnerArgs = []) {
+  return ({ sha, worktree, batchId, items }) => {
+    const args = [...runnerArgs, '--sha', sha, '--worktree', worktree, '--batch-id', batchId];
+    const raw = execFileSync(runnerBin, args, {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        MQ_BATCH_ID: batchId,
+        MQ_INTEGRATION_SHA: sha,
+        MQ_WORKTREE: worktree,
+        MQ_TASK_IDS: items.map((i) => i.taskId).join(','),
+      },
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return JSON.parse(raw.trim());
+  };
 }
 
 function makeShellRunner(runnerCmd) {
@@ -222,209 +335,287 @@ export async function processNextBatch({
     throw new Error(`Invalid maxBatch=${maxBatch}: must be an integer between 1 and ${MAX_BATCH_SIZE}.`);
   }
   if (typeof runner !== 'function') {
-    throw new Error('A cross-OS runner function or --runner-cmd is required.');
+    throw new Error('A cross-OS runner function, --runner-bin, or --runner-cmd is required.');
   }
 
-  const absRepo = path.resolve(repoDir);
-  const state = initQueue({ repoDir: absRepo });
-  if (state.pending.length === 0) {
-    return { processed: 0, landed: [], rejected: [], batches: [] };
-  }
-
-  const initialBatch = state.pending.splice(0, maxBatch);
-  writeJsonAtomic(stateFileFor(absRepo), state);
-
-  const report = {
-    processed: initialBatch.length,
-    landed: [],
-    rejected: [],
-    batches: [],
-  };
-
-  async function runSegment(segment, labelPrefix) {
-    if (segment.length === 0) return;
-
-    state.batchesRun += 1;
-    const batchId = `${labelPrefix}-b${state.batchesRun}`;
-    const built = buildIntegrationBatch(absRepo, state.mainBranch, segment, batchId);
-
-    try {
-      if (!built.ok) {
-        if (segment.length === 1) {
-          const bad = segment[0];
-          const rejection = {
-            ...bad,
-            batchId,
-            reason: 'cherry-pick-conflict',
-            failedPlatforms: [],
-            error: built.error,
-            rejectedAt: new Date().toISOString(),
-          };
-          state.rejected.push(rejection);
-          report.rejected.push(rejection);
-          report.batches.push({ batchId, items: [bad.taskId], outcome: 'CONFLICT_REJECTED' });
-          appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
-            phase: 'mq-evict',
-            decision: `Evicted ${bad.taskId} due to cherry-pick conflict`,
-            why: 'Commit conflicted with current main',
-            evidence: `batch=${batchId} sha=${bad.commitSha.slice(0, 10)}`,
-            result: 'REJECTED',
-          });
-          writeJsonAtomic(stateFileFor(absRepo), state);
-          return;
-        }
-
-        const mid = Math.floor(segment.length / 2);
-        const left = segment.slice(0, mid);
-        const right = segment.slice(mid);
-        report.batches.push({
-          batchId,
-          items: segment.map((i) => i.taskId),
-          outcome: 'CONFLICT_SPLIT',
-          left: left.map((i) => i.taskId),
-          right: right.map((i) => i.taskId),
-        });
-        appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
-          phase: 'mq-bisect',
-          decision: `Split conflicting batch ${batchId} (${segment.length} -> ${left.length} + ${right.length})`,
-          why: 'Isolate conflicting commit and land clean commits',
-          evidence: `batch=${batchId}`,
-          result: 'SPLIT',
-        });
-        cleanupWorktree(absRepo, built.worktreeDir);
-        await runSegment(left, `${batchId}L`);
-        await runSegment(right, `${batchId}R`);
-        return;
-      }
-
-      const osResults = await runner({
-        batchId,
-        sha: built.integrationSha,
-        worktree: built.worktreeDir,
-        items: segment,
-      });
-
-      const verdict = validateOsVerdicts(osResults, built.integrationSha);
-
-      if (verdict.passed) {
-        const landedSha = fastForwardMain(
-          absRepo,
-          state.mainBranch,
-          built.baseMainSha,
-          built.integrationSha
-        );
-        const receipt = {
-          version: 1,
-          batchId,
-          status: 'LANDED',
-          baseMainSha: built.baseMainSha,
-          landingSha: landedSha,
-          commits: segment.map((item) => ({
-            taskId: item.taskId,
-            engine: item.engine,
-            sourceSha: item.commitSha,
-            patchId: item.patchId,
-          })),
-          osResults,
-          landedAt: new Date().toISOString(),
-        };
-        const receiptPath = path.join(queueDirFor(absRepo), 'receipts', `${batchId}.json`);
-        writeJsonAtomic(receiptPath, receipt);
-        state.landed.push({ ...receipt, receiptPath });
-        report.landed.push({ ...receipt, receiptPath });
-        report.batches.push({
-          batchId,
-          items: segment.map((i) => i.taskId),
-          integrationSha: landedSha,
-          outcome: 'LANDED',
-        });
-        appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
-          phase: 'mq-land',
-          decision: `Landed batch ${batchId} (${segment.map((i) => i.taskId).join(', ')})`,
-          why: 'Passed Linux, macOS, and Windows on identical commit SHA',
-          evidence: `main=${landedSha.slice(0, 10)} receipt=${path.basename(receiptPath)}`,
-          result: 'LANDED',
-        });
-        writeJsonAtomic(stateFileFor(absRepo), state);
-        return;
-      }
-
-      if (segment.length === 1) {
-        const bad = segment[0];
-        const rejection = {
-          ...bad,
-          batchId,
-          integrationSha: built.integrationSha,
-          reason: 'os-verification-failed',
-          failedPlatforms: verdict.failedPlatforms,
-          osResults,
-          rejectedAt: new Date().toISOString(),
-        };
-        state.rejected.push(rejection);
-        report.rejected.push(rejection);
-        report.batches.push({
-          batchId,
-          items: [bad.taskId],
-          integrationSha: built.integrationSha,
-          outcome: 'EVICTED',
-          failedPlatforms: verdict.failedPlatforms.map((f) => f.platform),
-        });
-        appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
-          phase: 'mq-evict',
-          decision: `Evicted bad commit ${bad.taskId} (${bad.engine})`,
-          why: `Failed on ${verdict.failedPlatforms.map((f) => f.platform).join(', ')}`,
-          evidence: `sha=${bad.commitSha.slice(0, 10)} batch=${batchId}`,
-          result: 'REJECTED',
-        });
-        writeJsonAtomic(stateFileFor(absRepo), state);
-        return;
-      }
-
-      const mid = Math.floor(segment.length / 2);
-      const left = segment.slice(0, mid);
-      const right = segment.slice(mid);
-      report.batches.push({
-        batchId,
-        items: segment.map((i) => i.taskId),
-        integrationSha: built.integrationSha,
-        outcome: 'BISECT_SPLIT',
-        failedPlatforms: verdict.failedPlatforms.map((f) => f.platform),
-        left: left.map((i) => i.taskId),
-        right: right.map((i) => i.taskId),
-      });
-      appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
-        phase: 'mq-bisect',
-        decision: `Split failing batch ${batchId} (${segment.length} -> ${left.length} + ${right.length})`,
-        why: `Failed on ${verdict.failedPlatforms.map((f) => f.platform).join(', ')}`,
-        evidence: `batch=${batchId} sha=${built.integrationSha.slice(0, 10)}`,
-        result: 'SPLIT',
-      });
+  const absRepo = path.resolve(expandTilde(repoDir));
+  const mutateState = (fn) =>
+    withFileLockSync(stateLockFor(absRepo), () => {
+      const state = ensureQueueStateUnlocked(absRepo);
+      const out = fn(state);
       writeJsonAtomic(stateFileFor(absRepo), state);
-      cleanupWorktree(absRepo, built.worktreeDir);
-      built.worktreeDir = null;
+      return out;
+    });
 
-      await runSegment(left, `${batchId}L`);
-      await runSegment(right, `${batchId}R`);
-    } finally {
-      cleanupWorktree(absRepo, built.worktreeDir);
-    }
-  }
+  return withFileLock(
+    processLockFor(absRepo),
+    async () => {
+      const { mainBranch, initialBatch } = mutateState((state) => {
+        if (state.inFlight.length > 0) {
+          state.pending = [...state.inFlight, ...state.pending];
+          state.inFlight = [];
+        }
+        if (state.pending.length === 0) {
+          return { mainBranch: state.mainBranch, initialBatch: [] };
+        }
+        assertMainCleanIfCheckedOut(absRepo, state.mainBranch);
+        const batch = state.pending.splice(0, maxBatch);
+        state.inFlight = [...batch];
+        return { mainBranch: state.mainBranch, initialBatch: batch };
+      });
 
-  await runSegment(initialBatch, 'mq');
-  return report;
+      if (initialBatch.length === 0) {
+        return { processed: 0, landed: [], rejected: [], batches: [] };
+      }
+
+      const report = {
+        processed: initialBatch.length,
+        landed: [],
+        rejected: [],
+        batches: [],
+      };
+
+      const settleInFlight = (items) => {
+        const settledShas = new Set(items.map((i) => i.commitSha));
+        return (state) => {
+          state.inFlight = state.inFlight.filter((x) => !settledShas.has(x.commitSha));
+        };
+      };
+
+      async function runSegment(segment, labelPrefix) {
+        if (segment.length === 0) return;
+
+        const batchSeq = mutateState((state) => {
+          state.batchesRun += 1;
+          return state.batchesRun;
+        });
+        const batchId = `${labelPrefix}-b${batchSeq}`;
+        const built = buildIntegrationBatch(absRepo, mainBranch, segment, batchId);
+
+        try {
+          if (!built.ok) {
+            if (segment.length === 1) {
+              const bad = segment[0];
+              const rejection = {
+                ...bad,
+                batchId,
+                reason: 'cherry-pick-conflict',
+                failedPlatforms: [],
+                error: built.error,
+                rejectedAt: new Date().toISOString(),
+              };
+              mutateState((state) => {
+                state.rejected.push(rejection);
+                settleInFlight([bad])(state);
+              });
+              report.rejected.push(rejection);
+              report.batches.push({ batchId, items: [bad.taskId], outcome: 'CONFLICT_REJECTED' });
+              appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
+                phase: 'mq-evict',
+                decision: `Evicted ${bad.taskId} due to cherry-pick conflict`,
+                why: `Commit conflicted with current ${mainBranch}`,
+                evidence: `batch=${batchId} sha=${bad.commitSha.slice(0, 10)}`,
+                result: 'REJECTED',
+              });
+              return;
+            }
+
+            const mid = Math.floor(segment.length / 2);
+            const left = segment.slice(0, mid);
+            const right = segment.slice(mid);
+            report.batches.push({
+              batchId,
+              items: segment.map((i) => i.taskId),
+              outcome: 'CONFLICT_SPLIT',
+              left: left.map((i) => i.taskId),
+              right: right.map((i) => i.taskId),
+            });
+            appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
+              phase: 'mq-bisect',
+              decision: `Split conflicting batch ${batchId} (${segment.length} -> ${left.length} + ${right.length})`,
+              why: 'Isolate conflicting commit and land clean commits',
+              evidence: `batch=${batchId}`,
+              result: 'SPLIT',
+            });
+            cleanupWorktree(absRepo, built.worktreeDir);
+            built.worktreeDir = null;
+            await runSegment(left, `${batchId}L`);
+            await runSegment(right, `${batchId}R`);
+            return;
+          }
+
+          const osResults = await runner({
+            batchId,
+            sha: built.integrationSha,
+            worktree: built.worktreeDir,
+            items: segment,
+          });
+
+          const verdict = validateOsVerdicts(osResults, built.integrationSha);
+
+          if (verdict.passed) {
+            const landedSha = fastForwardMain(
+              absRepo,
+              mainBranch,
+              built.baseMainSha,
+              built.integrationSha
+            );
+            const normalizedOsResults = {};
+            for (const platform of REQUIRED_PLATFORMS) {
+              normalizedOsResults[platform] = {
+                ...osResults[platform],
+                status: 'PASS',
+                sha: landedSha,
+                exitCode: 0,
+              };
+            }
+            const receiptBody = {
+              version: 2,
+              repoId: computeRepoId(absRepo),
+              batchId,
+              mainBranch,
+              status: 'LANDED',
+              baseMainSha: built.baseMainSha,
+              landingSha: landedSha,
+              commits: segment.map((item) => ({
+                taskId: item.taskId,
+                engine: item.engine,
+                sourceSha: item.commitSha,
+                commitShas: item.commitShas || [item.commitSha],
+                patchId: item.patchId,
+                rangePatchId: item.rangePatchId || null,
+              })),
+              osResults: normalizedOsResults,
+              landedAt: new Date().toISOString(),
+            };
+            const receipt = {
+              ...receiptBody,
+              digest: buildReceiptDigest(receiptBody),
+            };
+            const receiptPath = path.join(queueDirFor(absRepo), 'receipts', `${batchId}.json`);
+            writeJsonAtomic(receiptPath, receipt);
+            mutateState((state) => {
+              state.landed.push({ ...receipt, receiptPath });
+              settleInFlight(segment)(state);
+            });
+            report.landed.push({ ...receipt, receiptPath });
+            report.batches.push({
+              batchId,
+              items: segment.map((i) => i.taskId),
+              integrationSha: landedSha,
+              outcome: 'LANDED',
+            });
+            appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
+              phase: 'mq-land',
+              decision: `Landed batch ${batchId} (${segment.map((i) => i.taskId).join(', ')})`,
+              why: 'Passed Linux, macOS, and Windows on identical commit SHA',
+              evidence: `${mainBranch}=${landedSha.slice(0, 10)} receipt=${path.basename(receiptPath)}`,
+              result: 'LANDED',
+            });
+            return;
+          }
+
+          if (segment.length === 1) {
+            const bad = segment[0];
+            const rejection = {
+              ...bad,
+              batchId,
+              integrationSha: built.integrationSha,
+              reason: 'os-verification-failed',
+              failedPlatforms: verdict.failedPlatforms,
+              osResults,
+              rejectedAt: new Date().toISOString(),
+            };
+            mutateState((state) => {
+              state.rejected.push(rejection);
+              settleInFlight([bad])(state);
+            });
+            report.rejected.push(rejection);
+            report.batches.push({
+              batchId,
+              items: [bad.taskId],
+              integrationSha: built.integrationSha,
+              outcome: 'EVICTED',
+              failedPlatforms: verdict.failedPlatforms.map((f) => f.platform),
+            });
+            appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
+              phase: 'mq-evict',
+              decision: `Evicted bad commit ${bad.taskId} (${bad.engine})`,
+              why: `Failed on ${verdict.failedPlatforms.map((f) => f.platform).join(', ')}`,
+              evidence: `sha=${bad.commitSha.slice(0, 10)} batch=${batchId}`,
+              result: 'REJECTED',
+            });
+            return;
+          }
+
+          const mid = Math.floor(segment.length / 2);
+          const left = segment.slice(0, mid);
+          const right = segment.slice(mid);
+          report.batches.push({
+            batchId,
+            items: segment.map((i) => i.taskId),
+            integrationSha: built.integrationSha,
+            outcome: 'BISECT_SPLIT',
+            failedPlatforms: verdict.failedPlatforms.map((f) => f.platform),
+            left: left.map((i) => i.taskId),
+            right: right.map((i) => i.taskId),
+          });
+          appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
+            phase: 'mq-bisect',
+            decision: `Split failing batch ${batchId} (${segment.length} -> ${left.length} + ${right.length})`,
+            why: `Failed on ${verdict.failedPlatforms.map((f) => f.platform).join(', ')}`,
+            evidence: `batch=${batchId} sha=${built.integrationSha.slice(0, 10)}`,
+            result: 'SPLIT',
+          });
+          cleanupWorktree(absRepo, built.worktreeDir);
+          built.worktreeDir = null;
+
+          await runSegment(left, `${batchId}L`);
+          await runSegment(right, `${batchId}R`);
+        } finally {
+          cleanupWorktree(absRepo, built.worktreeDir);
+        }
+      }
+
+      try {
+        await runSegment(initialBatch, 'mq');
+        return report;
+      } catch (err) {
+        const restored = mutateState((state) => {
+          const count = state.inFlight.length;
+          if (count > 0) {
+            state.pending = [...state.inFlight, ...state.pending];
+            state.inFlight = [];
+          }
+          return count;
+        });
+        appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
+          phase: 'mq-error',
+          decision: `Restored ${restored} in-flight commit(s) to pending after queue error`,
+          why: err.message,
+          evidence: `restored=${restored}`,
+          result: 'REQUEUED',
+        });
+        throw err;
+      }
+    },
+    { timeoutMs: 3000, staleMs: 600000 }
+  );
 }
 
 async function main() {
   const { command, flags } = parseCliArgs(process.argv.slice(2));
   if (!command || command === '--help' || flags.help) {
-    console.log('Usage: merge-queue.mjs <init|enqueue|process|status> --repo <path> [options]');
+    console.log(
+      'Usage: merge-queue.mjs <init|enqueue|process|status> --repo <path> [options]'
+    );
     process.exit(0);
   }
 
   const repoDir = requireFlag(flags, 'repo');
 
   if (command === 'init') {
-    const mainBranch = flags['main-branch'] ? String(flags['main-branch']) : 'main';
+    const mainBranch = flags['main-branch'] ? String(flags['main-branch']) : null;
     const state = initQueue({ repoDir, mainBranch });
     console.log(JSON.stringify(state, null, 2));
     return;
@@ -439,11 +630,23 @@ async function main() {
 
   if (command === 'process') {
     const maxBatch = flags['max-batch'] ? Number(flags['max-batch']) : MAX_BATCH_SIZE;
-    const runnerCmd = requireFlag(flags, 'runner-cmd');
+    let runner;
+    if (flags['runner-bin']) {
+      const bin = requireFlag(flags, 'runner-bin');
+      const args = Array.isArray(flags['runner-arg'])
+        ? flags['runner-arg'].map(String)
+        : flags['runner-arg']
+          ? [String(flags['runner-arg'])]
+          : [];
+      runner = makeArgvRunner(bin, args);
+    } else {
+      const runnerCmd = requireFlag(flags, 'runner-cmd');
+      runner = makeShellRunner(runnerCmd);
+    }
     const result = await processNextBatch({
       repoDir,
       maxBatch,
-      runner: makeShellRunner(runnerCmd),
+      runner,
     });
     console.log(JSON.stringify(result, null, 2));
     return;
@@ -457,6 +660,7 @@ async function main() {
           mainBranch: state.mainBranch,
           maxBatchSize: state.maxBatchSize,
           pendingCount: state.pending.length,
+          inFlightCount: state.inFlight.length,
           landedBatches: state.landed.length,
           rejectedCount: state.rejected.length,
           pending: state.pending,

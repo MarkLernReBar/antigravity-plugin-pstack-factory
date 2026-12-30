@@ -8,21 +8,23 @@ import {
 import { z } from "zod";
 import type {
   ActiveRepoSnapshot,
+  EngineKind,
   FactoryOpenPayload,
   FactoryTab,
   PstackHealth,
   RepoEntry,
+  TaskDetailPayload,
 } from "./core/types.js";
 import { PipelineDiagram } from "./ui/PipelineDiagram.js";
 import { QueuePanel, SkillsPanel, TasksPanel, TrailPanel } from "./ui/Panels.js";
 import "./ui/theme.css";
 
-const TABS: Array<{ id: FactoryTab; label: string; keyHint: string }> = [
-  { id: "pipeline", label: "Pipeline", keyHint: "1" },
-  { id: "tasks", label: "Tasks 2x2", keyHint: "2" },
-  { id: "queue", label: "Merge Queue", keyHint: "3" },
-  { id: "skills", label: "Skills & A/B", keyHint: "4" },
-  { id: "trail", label: "Trail", keyHint: "5" },
+const TABS: Array<{ id: FactoryTab; label: string; shortLabel: string; keyHint: string }> = [
+  { id: "pipeline", label: "Pipeline", shortLabel: "Pipeline", keyHint: "1" },
+  { id: "tasks", label: "Tasks 2x2", shortLabel: "Tasks", keyHint: "2" },
+  { id: "queue", label: "Merge Queue", shortLabel: "Queue", keyHint: "3" },
+  { id: "skills", label: "Skills & A/B", shortLabel: "Skills", keyHint: "4" },
+  { id: "trail", label: "Trail", shortLabel: "Trail", keyHint: "5" },
 ];
 
 function structuredOf(result: unknown): Record<string, unknown> | null {
@@ -56,6 +58,7 @@ function PstackFactoryApp() {
   const appRef = useRef<App | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const gotToolPayloadRef = useRef(false);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const [connected, setConnected] = useState(false);
   const [canMessage, setCanMessage] = useState(false);
@@ -73,27 +76,60 @@ function PstackFactoryApp() {
     },
     errors: [],
   });
+  const [demoSandboxExists, setDemoSandboxExists] = useState(false);
   const [repos, setRepos] = useState<RepoEntry[]>([]);
   const [activeRepo, setActiveRepo] = useState<ActiveRepoSnapshot | null>(null);
 
   const [addRepoOpen, setAddRepoOpen] = useState(false);
   const [repoInput, setRepoInput] = useState("");
+  const [confirmSandboxReset, setConfirmSandboxReset] = useState(false);
+  const [copyFallback, setCopyFallback] = useState<{ label: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const showNotice = useCallback((msg: string) => {
-    setError(null);
-    setNotice(msg);
-    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 3200);
+  const clearNoticeTimer = useCallback(() => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
   }, []);
+
+  const showNotice = useCallback(
+    (msg: string) => {
+      setError(null);
+      setNotice(msg);
+      clearNoticeTimer();
+      noticeTimerRef.current = window.setTimeout(() => setNotice(null), 3200);
+    },
+    [clearNoticeTimer],
+  );
+
+  const showError = useCallback(
+    (msg: string) => {
+      clearNoticeTimer();
+      setNotice(null);
+      setError(msg);
+    },
+    [clearNoticeTimer],
+  );
+
+  const selectTab = useCallback(
+    (next: FactoryTab) => {
+      setTab(next);
+      clearNoticeTimer();
+      setNotice(null);
+      setConfirmSandboxReset(false);
+    },
+    [clearNoticeTimer],
+  );
 
   const applyPayload = useCallback((raw: Record<string, unknown> | null) => {
     if (!raw || raw.view !== "factory") return;
     const payload = raw as unknown as FactoryOpenPayload;
     gotToolPayloadRef.current = true;
     setPstackHealth(payload.pstackHealth);
+    setDemoSandboxExists(Boolean(payload.demoSandboxExists));
     setRepos(payload.repos ?? []);
     setActiveRepo(payload.activeRepo ?? null);
     if (payload.initialTab) {
@@ -119,15 +155,15 @@ function PstackFactoryApp() {
         });
         applyPayload(data);
       } catch (err) {
-        setError((err as Error).message);
+        showError((err as Error).message);
       } finally {
         setBusy(false);
       }
     },
-    [applyPayload, callTool, tab],
+    [applyPayload, callTool, showError, tab],
   );
 
-  // Keyboard shortcuts: 1-5 tabs, r refresh
+  // Keyboard shortcuts: 1-5 tabs, r refresh (respects busy)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -135,17 +171,18 @@ function PstackFactoryApp() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const idx = Number(e.key) - 1;
       if (idx >= 0 && idx < TABS.length) {
-        setTab(TABS[idx]!.id);
-      } else if (e.key === "r" || e.key === "R") {
+        selectTab(TABS[idx]!.id);
+      } else if ((e.key === "r" || e.key === "R") && !busy) {
         void refresh(activeRepo?.path);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeRepo?.path, refresh]);
+  }, [activeRepo?.path, busy, refresh, selectTab]);
 
   useEffect(() => {
-    const app = new App({ name: "pstack-factory", version: "0.2.0" }, {});
+    gotToolPayloadRef.current = false;
+    const app = new App({ name: "pstack-factory", version: "0.3.0" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -191,10 +228,31 @@ function PstackFactoryApp() {
           }
         }, 120);
       } catch (err) {
-        setError((err as Error).message);
+        showError((err as Error).message);
       }
     })();
-  }, [applyPayload]);
+
+    return () => {
+      clearNoticeTimer();
+    };
+  }, [applyPayload, clearNoticeTimer, showError]);
+
+  const copyText = useCallback(
+    async (text: string, label: string) => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          setCopyFallback(null);
+          showNotice(`Copied (${label})`);
+          return;
+        }
+      } catch {
+        // Fall through to selectable bar.
+      }
+      setCopyFallback({ label, text });
+    },
+    [showNotice],
+  );
 
   const dispatchPrompt = useCallback(
     async (prompt: string, label: string) => {
@@ -205,20 +263,16 @@ function PstackFactoryApp() {
             role: "user",
             content: [{ type: "text", text: prompt }],
           });
+          setCopyFallback(null);
           showNotice(label);
           return;
         } catch {
-          // Fall back to clipboard.
+          // Fall back to clipboard or selectable bar.
         }
       }
-      try {
-        await navigator.clipboard?.writeText(prompt);
-        showNotice(`Copied prompt (${label})`);
-      } catch {
-        setError(`Copy manually: ${prompt}`);
-      }
+      await copyText(prompt, label);
     },
-    [canMessage, showNotice],
+    [canMessage, copyText, showNotice],
   );
 
   const openFileInHost = useCallback(
@@ -240,12 +294,14 @@ function PstackFactoryApp() {
           },
           z.object({ isError: z.boolean().optional() }).passthrough(),
         );
-        if (res?.isError) showNotice(`File: ${absPath}`);
+        if (res?.isError) {
+          setCopyFallback({ label: "File path", text: absPath });
+        }
       } catch {
-        showNotice(`File: ${absPath}`);
+        setCopyFallback({ label: "File path", text: absPath });
       }
     },
-    [showNotice],
+    [],
   );
 
   const handleAddRepo = async () => {
@@ -259,22 +315,84 @@ function PstackFactoryApp() {
       setAddRepoOpen(false);
       showNotice(`Attached ${trimmed}`);
     } catch (err) {
-      setError((err as Error).message);
+      showError((err as Error).message);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleCreateDemo = async () => {
+  const handleRemoveRepo = async () => {
+    if (!activeRepo) return;
+    const removedName = activeRepo.name;
     setBusy(true);
+    try {
+      const data = await callTool("app_remove_repo", { repo: activeRepo.path });
+      applyPayload(data);
+      showNotice(`Detached ${removedName}.`);
+    } catch (err) {
+      showError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const executeCreateDemo = async () => {
+    setBusy(true);
+    setConfirmSandboxReset(false);
     try {
       const data = await callTool("app_create_demo", {});
       applyPayload(data);
       showNotice("Loaded live sandbox: 4 tasks, Windows bisection eviction, and 2 blind A/B runs.");
     } catch (err) {
-      setError((err as Error).message);
+      showError((err as Error).message);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSandboxClick = () => {
+    if (demoSandboxExists) {
+      setConfirmSandboxReset((v) => !v);
+      return;
+    }
+    void executeCreateDemo();
+  };
+
+  const handleInitTask = async (params: {
+    taskId: string;
+    engine: EngineKind;
+    builderA: string;
+    builderB: string;
+    reviewer1: string;
+    reviewer2: string;
+    briefText: string;
+  }) => {
+    if (!activeRepo) return false;
+    setBusy(true);
+    try {
+      const data = await callTool("app_init_task", {
+        repo: activeRepo.path,
+        ...params,
+      });
+      applyPayload(data);
+      showNotice(`Initialized isolated 2x2 clones for ${params.taskId}.`);
+      return true;
+    } catch (err) {
+      showError((err as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInspectTask = async (taskId: string): Promise<TaskDetailPayload | null> => {
+    if (!activeRepo) return null;
+    try {
+      const data = await callTool("app_get_task_detail", { repo: activeRepo.path, taskId });
+      return data as unknown as TaskDetailPayload;
+    } catch (err) {
+      showError((err as Error).message);
+      return null;
     }
   };
 
@@ -286,7 +404,7 @@ function PstackFactoryApp() {
       applyPayload(data);
       showNotice(`Queued ${taskId}.`);
     } catch (err) {
-      setError((err as Error).message);
+      showError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -300,7 +418,7 @@ function PstackFactoryApp() {
       applyPayload(data);
       showNotice("Initialized queue state.");
     } catch (err) {
-      setError((err as Error).message);
+      showError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -309,6 +427,7 @@ function PstackFactoryApp() {
   const handleInstallTemplates = async (opts: {
     prePushHook?: boolean;
     matrixWorkflow?: boolean;
+    force?: boolean;
   }) => {
     if (!activeRepo) return;
     setBusy(true);
@@ -317,7 +436,21 @@ function PstackFactoryApp() {
       applyPayload(data);
       showNotice("Installed enforcement template.");
     } catch (err) {
-      setError((err as Error).message);
+      showError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBootstrapDocs = async (opts: { principles?: boolean; goals?: boolean }) => {
+    if (!activeRepo) return;
+    setBusy(true);
+    try {
+      const data = await callTool("app_bootstrap_docs", { repo: activeRepo.path, ...opts });
+      applyPayload(data);
+      showNotice("Bootstrapped judgment documentation.");
+    } catch (err) {
+      showError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -353,6 +486,44 @@ function PstackFactoryApp() {
     return null;
   };
 
+  const onTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      const next = (idx + 1) % TABS.length;
+      selectTab(TABS[next]!.id);
+      tabRefs.current[next]?.focus();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      const prev = (idx - 1 + TABS.length) % TABS.length;
+      selectTab(TABS[prev]!.id);
+      tabRefs.current[prev]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      selectTab(TABS[0]!.id);
+      tabRefs.current[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      const last = TABS.length - 1;
+      selectTab(TABS[last]!.id);
+      tabRefs.current[last]?.focus();
+    }
+  };
+
+  const renderEmptyRepoCta = () => (
+    <div className="pf-empty">
+      <div style={{ fontWeight: 600 }}>No repository attached yet</div>
+      <div className="pf-muted">Attach a local git repository or load the live demo sandbox.</div>
+      <div className="pf-controls">
+        <button className="pf-btn sm primary" disabled={busy} onClick={handleSandboxClick}>
+          Load Live Sandbox
+        </button>
+        <button className="pf-btn sm" onClick={() => setAddRepoOpen(true)}>
+          Attach Repository
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <div className="pf-shell" data-theme={theme}>
       <header className="pf-header">
@@ -361,15 +532,18 @@ function PstackFactoryApp() {
           <span className="pf-brand-title">pstack Factory</span>
           <span className={`pf-live-dot ${connected ? "" : "idle"}`} title={connected ? "Connected" : "Connecting"} />
           <span className="pf-sep" />
-          <span className="pf-mono pf-muted">
-            {activeRepo ? `${activeRepo.branch}@${activeRepo.mainSha}` : `pstack ${pstackHealth.checkedPstackSkills}/22`}
+          <span className="pf-mono pf-muted pf-branch-badge">
+            {activeRepo
+              ? `${activeRepo.branch}@${activeRepo.mainSha}`
+              : `pstack ${pstackHealth.checkedPstackSkills}/${pstackHealth.checkedPstackSkills}`}
           </span>
         </div>
 
         <div className="pf-controls">
           {repos.length > 0 && (
             <select
-              className="pf-select"
+              className="pf-select pf-repo-select"
+              aria-label="Active repository"
               value={activeRepo?.path ?? ""}
               onChange={(e) => void refresh(e.target.value)}
             >
@@ -380,10 +554,20 @@ function PstackFactoryApp() {
               ))}
             </select>
           )}
+          {activeRepo && (
+            <button
+              className="pf-btn sm ghost"
+              disabled={busy}
+              onClick={handleRemoveRepo}
+              title={`Detach ${activeRepo.name} from registry`}
+            >
+              Detach
+            </button>
+          )}
           <button className="pf-btn sm" onClick={() => setAddRepoOpen((v) => !v)}>
             + Repo
           </button>
-          <button className="pf-btn sm" disabled={busy} onClick={handleCreateDemo}>
+          <button className="pf-btn sm" disabled={busy} onClick={handleSandboxClick}>
             Sandbox
           </button>
           <button
@@ -401,8 +585,9 @@ function PstackFactoryApp() {
         <div className="pf-header" style={{ background: "var(--bg-surface)" }}>
           <input
             className="pf-input pf-mono"
-            style={{ flex: 1, minWidth: 220 }}
-            placeholder="/absolute/path/to/git/repository"
+            aria-label="Git repository path"
+            style={{ flex: 1, minWidth: 160 }}
+            placeholder="~/path/to/git/repo or /abs/path"
             value={repoInput}
             onChange={(e) => setRepoInput(e.target.value)}
             onKeyDown={(e) => {
@@ -415,19 +600,42 @@ function PstackFactoryApp() {
         </div>
       )}
 
-      <nav className="pf-tabs" role="tablist">
+      {confirmSandboxReset && (
+        <div className="pf-confirm-bar">
+          <span>Reset demo sandbox? This wipes local files in demo-sandbox and recreates it.</span>
+          <div className="pf-controls">
+            <button className="pf-btn sm primary" disabled={busy} onClick={() => void executeCreateDemo()}>
+              Confirm Reset
+            </button>
+            <button className="pf-btn sm ghost" onClick={() => setConfirmSandboxReset(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      <nav className="pf-tabs" role="tablist" aria-label="pstack Factory views">
         <div className="pf-tab-list">
-          {TABS.map((t) => {
+          {TABS.map((t, idx) => {
             const count = tabCount(t.id);
+            const active = tab === t.id;
             return (
               <button
                 key={t.id}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                id={`pf-tab-${t.id}`}
                 role="tab"
-                aria-selected={tab === t.id}
-                className={`pf-tab ${tab === t.id ? "active" : ""}`}
-                onClick={() => setTab(t.id)}
+                aria-selected={active}
+                aria-controls={`pf-panel-${t.id}`}
+                tabIndex={active ? 0 : -1}
+                className={`pf-tab ${active ? "active" : ""}`}
+                onClick={() => selectTab(t.id)}
+                onKeyDown={(e) => onTabKeyDown(e, idx)}
               >
-                {t.label}
+                <span className="pf-tab-long">{t.label}</span>
+                <span className="pf-tab-short">{t.shortLabel}</span>
                 {count !== null && <span className="pf-tab-num">{count}</span>}
               </button>
             );
@@ -436,17 +644,48 @@ function PstackFactoryApp() {
       </nav>
 
       <main className="pf-main">
-        <div className="pf-container" key={tab}>
+        <div
+          className="pf-container"
+          key={tab}
+          role="tabpanel"
+          id={`pf-panel-${tab}`}
+          aria-labelledby={`pf-tab-${tab}`}
+        >
           {notice && (
-            <div className="pf-toast">
-              <span>{notice}</span>
+            <div className="pf-toast" role="status">
+              <span className="pf-toast-msg">{notice}</span>
               <button className="pf-btn sm ghost" onClick={() => setNotice(null)}>Dismiss</button>
             </div>
           )}
           {error && (
-            <div className="pf-toast err">
-              <span>{error}</span>
+            <div className="pf-toast err" role="alert">
+              <span className="pf-toast-msg">{error}</span>
               <button className="pf-btn sm ghost" onClick={() => setError(null)}>Dismiss</button>
+            </div>
+          )}
+          {copyFallback && (
+            <div className="pf-copy-bar">
+              <div className="pf-row">
+                <span className="pf-mono pf-muted">{copyFallback.label}</span>
+                <div className="pf-controls">
+                  <button
+                    className="pf-btn sm"
+                    onClick={() => void copyText(copyFallback.text, copyFallback.label)}
+                  >
+                    Copy
+                  </button>
+                  <button className="pf-btn sm ghost" onClick={() => setCopyFallback(null)}>
+                    Close
+                  </button>
+                </div>
+              </div>
+              <input
+                className="pf-input pf-mono"
+                aria-label={copyFallback.label}
+                readOnly
+                value={copyFallback.text}
+                onFocus={(e) => e.currentTarget.select()}
+              />
             </div>
           )}
 
@@ -461,7 +700,7 @@ function PstackFactoryApp() {
                     </div>
                   </div>
                   <div className="pf-controls">
-                    <button className="pf-btn sm primary" disabled={busy} onClick={handleCreateDemo}>
+                    <button className="pf-btn sm primary" disabled={busy} onClick={handleSandboxClick}>
                       Load Live Sandbox
                     </button>
                     <button className="pf-btn sm" onClick={() => setAddRepoOpen(true)}>
@@ -474,7 +713,7 @@ function PstackFactoryApp() {
               <PipelineDiagram
                 repo={activeRepo}
                 pstackHealth={pstackHealth}
-                onSelectTab={setTab}
+                onSelectTab={selectTab}
               />
 
               {activeRepo && (
@@ -482,7 +721,7 @@ function PstackFactoryApp() {
                   <div className="pf-metrics">
                     <div className="pf-metric">
                       <div className="pf-metric-val ok">{activeRepo.counts.landedCommits}</div>
-                      <div className="pf-metric-label">Landed on main</div>
+                      <div className="pf-metric-label">Landed on {activeRepo.queue.mainBranch}</div>
                     </div>
                     <div className="pf-metric">
                       <div className="pf-metric-val">{activeRepo.counts.pendingQueue}/3</div>
@@ -547,7 +786,7 @@ function PstackFactoryApp() {
                         Builds and fixes routed through two blind builders and two independent reviewers.
                       </div>
                       <div>
-                        <button className="pf-btn sm" onClick={() => setTab("tasks")}>
+                        <button className="pf-btn sm" onClick={() => selectTab("tasks")}>
                           Open 2x2 Gate
                         </button>
                       </div>
@@ -589,12 +828,15 @@ function PstackFactoryApp() {
               <TasksPanel
                 repo={activeRepo}
                 canMessage={canMessage}
+                busy={busy}
                 onDispatchPrompt={dispatchPrompt}
+                onInitTask={handleInitTask}
+                onInspectTask={handleInspectTask}
                 onEnqueueTask={handleEnqueueTask}
                 onValidateSeats={handleValidateSeats}
               />
             ) : (
-              <div className="pf-empty">Attach a repository or load the live sandbox first.</div>
+              renderEmptyRepoCta()
             ))}
 
           {tab === "queue" &&
@@ -602,12 +844,13 @@ function PstackFactoryApp() {
               <QueuePanel
                 repo={activeRepo}
                 canMessage={canMessage}
+                busy={busy}
                 onInitQueue={handleInitQueue}
                 onInstallTemplates={handleInstallTemplates}
                 onDispatchPrompt={dispatchPrompt}
               />
             ) : (
-              <div className="pf-empty">Attach a repository or load the live sandbox first.</div>
+              renderEmptyRepoCta()
             ))}
 
           {tab === "skills" &&
@@ -616,19 +859,21 @@ function PstackFactoryApp() {
                 repo={activeRepo}
                 pstackHealth={pstackHealth}
                 canMessage={canMessage}
+                busy={busy}
                 onOpenFile={openFileInHost}
+                onBootstrapDocs={handleBootstrapDocs}
                 onDispatchPrompt={dispatchPrompt}
                 onCheckBlinding={handleCheckBlinding}
               />
             ) : (
-              <div className="pf-empty">Attach a repository or load the live sandbox first.</div>
+              renderEmptyRepoCta()
             ))}
 
           {tab === "trail" &&
             (activeRepo ? (
               <TrailPanel repo={activeRepo} />
             ) : (
-              <div className="pf-empty">Attach a repository or load the live sandbox first.</div>
+              renderEmptyRepoCta()
             ))}
         </div>
       </main>
@@ -639,7 +884,10 @@ function PstackFactoryApp() {
           <kbd className="pf-kbd">R</kbd> refresh
         </span>
         <span className="pf-mono">
-          {pstackHealth.ok ? "pstack 22/22 verified" : "pstack check failed"} · 4-model wall · 3-OS bisect
+          {pstackHealth.ok
+            ? `pstack ${pstackHealth.checkedPstackSkills}/${pstackHealth.checkedPstackSkills} verified`
+            : "pstack check failed"}{" "}
+          · 4-model wall · 3-OS bisect
         </span>
       </footer>
     </div>

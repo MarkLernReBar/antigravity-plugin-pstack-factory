@@ -44,14 +44,14 @@ node ~/.gemini/config/plugins/pstack-factory/scripts/merge-queue.mjs enqueue \
 Choose the OS runner mode matching your environment:
 
 - **GitHub Actions cross-OS matrix (recommended for real Linux + macOS + Windows):**
-  Ensure `.github/workflows/merge-queue-matrix.yml` (copied from `../../templates/merge-queue-matrix.yml`) is committed, then pass `--runner-cmd "node ~/.gemini/config/plugins/pstack-factory/scripts/gh-matrix-runner.mjs --repo ."` to `merge-queue.mjs process`. The bridge pushes a temporary `mq/batch-<id>` ref, dispatches `workflow_dispatch`, waits for all 3 matrix jobs (`linux`, `macos`, `windows`), downloads `.mq-verdict/<platform>.json` artifacts, deletes the temporary ref, and prints the JSON verdicts.
-- **Custom runner command (local + Docker Linux + remote Windows SSH/CI):**
-  Pass `--runner-cmd "<cmd>"`. `merge-queue.mjs` passes `--sha <integration-sha> --worktree <path> --batch-id <id>` and reads a JSON object on stdout:
+  Ensure `.github/workflows/merge-queue-matrix.yml` (copied from `../../templates/merge-queue-matrix.yml`) is committed, then pass `--runner-bin node --runner-arg ~/.gemini/config/plugins/pstack-factory/scripts/gh-matrix-runner.mjs --runner-arg --repo --runner-arg .` to `merge-queue.mjs process`. The bridge pushes a temporary `mq/batch-<id>` ref, dispatches `workflow_dispatch` with deterministic `run-name` matching, waits for all 3 matrix jobs (`linux`, `macos`, `windows`), downloads and strictly validates `.mq-verdict/<platform>.json` artifacts (`platform`, `batchId`, `sha`, `exitCode === 0`), deletes the temporary ref, and prints JSON verdicts.
+- **Custom runner executable (shell-free preferred):**
+  Pass `--runner-bin <executable>` with repeatable `--runner-arg <arg>` (or trusted local `--runner-cmd "<cmd>"`). `merge-queue.mjs` appends `--sha <integration-sha> --worktree <path> --batch-id <id>` and reads a JSON object on stdout:
   ```json
   {
-    "linux": { "status": "PASS", "sha": "<sha>", "log": "..." },
-    "macos": { "status": "PASS", "sha": "<sha>", "log": "..." },
-    "windows": { "status": "PASS", "sha": "<sha>", "log": "..." }
+    "linux": { "status": "PASS", "sha": "<sha>", "exitCode": 0, "log": "..." },
+    "macos": { "status": "PASS", "sha": "<sha>", "exitCode": 0, "log": "..." },
+    "windows": { "status": "PASS", "sha": "<sha>", "exitCode": 0, "log": "..." }
   }
   ```
 

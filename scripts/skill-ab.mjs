@@ -4,31 +4,36 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   appendDecisionRow,
+  assertWithinDir,
+  expandTilde,
   isCliEntry,
   parseCliArgs,
   readJson,
   requireFlag,
+  validateSlug,
   writeJsonAtomic,
 } from './common.mjs';
 
 export const MAX_SKILL_BYTES = 24000;
 
-export const FORBIDDEN_BLINDING_WORDS = [
-  'eval',
-  'test',
-  'judge',
-  'experiment',
-  'rubric',
-  'score',
-  'compare',
-  'benchmark',
-  'candidate',
-  'arena',
-  'variant',
-  'baseline',
-  'control',
-  'treatment',
+export const FORBIDDEN_BLINDING_PATTERNS = [
+  { word: 'eval', regex: /\beval(?:s|uate|uates|uated|uating|uation|uations)?\b/i },
+  { word: 'test', regex: /\btest(?:s|ed|ing|er|ers)?\b/i },
+  { word: 'judge', regex: /\bjudg(?:e|es|ed|ing|ment|ments|ement|ements)\b/i },
+  { word: 'experiment', regex: /\bexperiment(?:s|ed|ing|al|ation)?\b/i },
+  { word: 'rubric', regex: /\brubrics?\b/i },
+  { word: 'score', regex: /\bscor(?:e|es|ed|ing)\b/i },
+  { word: 'compare', regex: /\bcompar(?:e|es|ed|ing|ison|isons|ative)\b/i },
+  { word: 'benchmark', regex: /\bbenchmark(?:s|ed|ing)?\b/i },
+  { word: 'candidate', regex: /\bcandidates?\b/i },
+  { word: 'arena', regex: /\barenas?\b/i },
+  { word: 'variant', regex: /\bvariants?\b/i },
+  { word: 'baseline', regex: /\bbaselines?\b/i },
+  { word: 'control', regex: /\bcontrol(?:s|led|ling)?\b/i },
+  { word: 'treatment', regex: /\btreatments?\b/i },
 ];
+
+export const FORBIDDEN_BLINDING_WORDS = FORBIDDEN_BLINDING_PATTERNS.map((p) => p.word);
 
 const MECHANICAL_SMELL_PATTERNS = [
   {
@@ -43,15 +48,37 @@ const MECHANICAL_SMELL_PATTERNS = [
   },
 ];
 
+function extractYamlField(lines, fieldName) {
+  const rx = new RegExp(`^${fieldName}:[ \\t]*(.*)$`);
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = lines[i].match(rx);
+    if (!match) continue;
+    const inline = match[1].trim();
+    if (/^[>|][+-]?$/.test(inline)) {
+      const bodyLines = [];
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (/^[ \t]+\S/.test(lines[j])) {
+          bodyLines.push(lines[j].trim());
+        } else if (/^\s*$/.test(lines[j])) {
+          continue;
+        } else {
+          break;
+        }
+      }
+      return bodyLines.join(' ').trim();
+    }
+    return inline.replace(/^["']|["']$/g, '').trim();
+  }
+  return '';
+}
+
 function parseFrontmatter(content) {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) return null;
-  const block = match[1];
-  const nameMatch = block.match(/^name:\s*(.+)$/m);
-  const descMatch = block.match(/^description:\s*(.+)$/m);
+  const lines = match[1].split(/\r?\n/);
   return {
-    name: nameMatch ? nameMatch[1].trim().replace(/^["']|["']$/g, '') : '',
-    description: descMatch ? descMatch[1].trim().replace(/^["']|["']$/g, '') : '',
+    name: extractYamlField(lines, 'name'),
+    description: extractYamlField(lines, 'description'),
   };
 }
 
@@ -89,13 +116,20 @@ export function lintSkillEdit({ baselineText, candidateText }) {
 
 export function scanForBlindingLeaks(text, contextLabel = 'input') {
   const leaks = [];
-  for (const word of FORBIDDEN_BLINDING_WORDS) {
-    const regex = new RegExp(`\\b${word}s?\\b`, 'i');
+  for (const { word, regex } of FORBIDDEN_BLINDING_PATTERNS) {
     if (regex.test(text)) {
       leaks.push({ word, context: contextLabel });
     }
   }
   return leaks;
+}
+
+function readSealedKey(absWorkDir) {
+  const privatePath = path.join(absWorkDir, 'private', 'sealed-key.json');
+  if (fs.existsSync(privatePath)) return readJson(privatePath);
+  const legacyPath = path.join(absWorkDir, 'sealed-key.json');
+  if (fs.existsSync(legacyPath)) return readJson(legacyPath);
+  throw new Error(`Missing sealed-key.json under ${absWorkDir}.`);
 }
 
 export function prepareAbSuite({
@@ -106,8 +140,9 @@ export function prepareAbSuite({
   tasks,
   deterministicFlip = null,
 }) {
-  const baselineText = fs.readFileSync(baselinePath, 'utf8');
-  const candidateText = fs.readFileSync(candidatePath, 'utf8');
+  const safeSkillName = validateSlug(skillName, 'skill-name');
+  const baselineText = fs.readFileSync(path.resolve(expandTilde(baselinePath)), 'utf8');
+  const candidateText = fs.readFileSync(path.resolve(expandTilde(candidatePath)), 'utf8');
 
   const lint = lintSkillEdit({ baselineText, candidateText });
   if (!lint.ok) {
@@ -118,16 +153,22 @@ export function prepareAbSuite({
     throw new Error('Blind A/B suite requires at least 3 realistic tasks.');
   }
 
+  const seenTaskIds = new Set();
   const allLeaks = [];
   for (const task of tasks) {
     if (!task.id || !task.prompt) {
       throw new Error('Every task must have "id" and "prompt".');
     }
-    allLeaks.push(...scanForBlindingLeaks(task.id, `taskId:${task.id}`));
-    allLeaks.push(...scanForBlindingLeaks(task.prompt, `prompt:${task.id}`));
+    const safeTaskId = validateSlug(task.id, 'task.id');
+    if (seenTaskIds.has(safeTaskId)) {
+      throw new Error(`Duplicate task id "${safeTaskId}" in A/B suite.`);
+    }
+    seenTaskIds.add(safeTaskId);
+    allLeaks.push(...scanForBlindingLeaks(safeTaskId, `taskId:${safeTaskId}`));
+    allLeaks.push(...scanForBlindingLeaks(task.prompt, `prompt:${safeTaskId}`));
     if (Array.isArray(task.fixtureNames)) {
       for (const name of task.fixtureNames) {
-        allLeaks.push(...scanForBlindingLeaks(name, `fixture:${task.id}/${name}`));
+        allLeaks.push(...scanForBlindingLeaks(name, `fixture:${safeTaskId}/${name}`));
       }
     }
   }
@@ -137,32 +178,36 @@ export function prepareAbSuite({
     throw new Error(`Blinding violation detected: ${summary}`);
   }
 
-  const absWorkDir = path.resolve(workDir);
-  fs.mkdirSync(absWorkDir, { recursive: true });
+  const absWorkDir = path.resolve(expandTilde(workDir));
+  const privateDir = path.join(absWorkDir, 'private');
+  const judgeDir = path.join(absWorkDir, 'judge');
+  fs.mkdirSync(privateDir, { recursive: true });
+  fs.mkdirSync(path.join(judgeDir, 'outputs'), { recursive: true });
 
   const sealedKey = {
-    version: 1,
-    skillName,
-    baselinePath: path.resolve(baselinePath),
-    candidatePath: path.resolve(candidatePath),
+    version: 2,
+    skillName: safeSkillName,
+    baselinePath: path.resolve(expandTilde(baselinePath)),
+    candidatePath: path.resolve(expandTilde(candidatePath)),
     tasks: {},
     createdAt: new Date().toISOString(),
   };
 
   const executionPlan = {
-    version: 1,
-    skillName,
+    version: 2,
+    skillName: safeSkillName,
     tasks: [],
   };
 
   const judgePacket = {
-    version: 1,
+    version: 2,
     instructions:
       'Compare Output X and Output Y for each task on one scale using the rubric. Never assume which slot holds the edit.',
     tasks: [],
   };
 
   tasks.forEach((task, idx) => {
+    const safeTaskId = validateSlug(task.id, 'task.id');
     const flip =
       typeof deterministicFlip === 'function'
         ? Boolean(deterministicFlip(idx, task))
@@ -178,8 +223,13 @@ export function prepareAbSuite({
       [dirX, slotXArm],
       [dirY, slotYArm],
     ]) {
-      const skillDir = path.join(dir, '.agents', 'skills', skillName);
+      const skillDir = assertWithinDir(
+        dir,
+        path.join(dir, '.agents', 'skills', safeSkillName),
+        'skillDir'
+      );
       fs.mkdirSync(skillDir, { recursive: true });
+      fs.mkdirSync(path.join(dir, 'output'), { recursive: true });
       fs.writeFileSync(
         path.join(skillDir, 'SKILL.md'),
         arm === 'candidate' ? candidateText : baselineText,
@@ -188,15 +238,22 @@ export function prepareAbSuite({
       fs.writeFileSync(path.join(dir, 'request.md'), `${task.prompt.trim()}\n`, 'utf8');
     }
 
-    sealedKey.tasks[task.id] = {
+    const judgeOutX = path.join(judgeDir, 'outputs', safeTaskId, 'X');
+    const judgeOutY = path.join(judgeDir, 'outputs', safeTaskId, 'Y');
+    fs.mkdirSync(judgeOutX, { recursive: true });
+    fs.mkdirSync(judgeOutY, { recursive: true });
+
+    sealedKey.tasks[safeTaskId] = {
       X: slotXArm,
       Y: slotYArm,
       workspaceX: dirX,
       workspaceY: dirY,
+      judgeOutputX: judgeOutX,
+      judgeOutputY: judgeOutY,
     };
 
     executionPlan.tasks.push({
-      taskId: task.id,
+      taskId: safeTaskId,
       prompt: task.prompt,
       workspaces: [
         { slot: 'X', dir: dirX },
@@ -205,41 +262,88 @@ export function prepareAbSuite({
     });
 
     judgePacket.tasks.push({
-      taskId: task.id,
+      taskId: safeTaskId,
       prompt: task.prompt,
-      outputX: path.join(dirX, 'output'),
-      outputY: path.join(dirY, 'output'),
+      outputX: judgeOutX,
+      outputY: judgeOutY,
     });
   });
 
-  writeJsonAtomic(path.join(absWorkDir, 'sealed-key.json'), sealedKey);
-  writeJsonAtomic(path.join(absWorkDir, 'execution-plan.json'), executionPlan);
-  writeJsonAtomic(path.join(absWorkDir, 'judge-packet.json'), judgePacket);
+  const sealedKeyPath = path.join(privateDir, 'sealed-key.json');
+  const executionPlanPath = path.join(absWorkDir, 'execution-plan.json');
+  const judgePacketPath = path.join(judgeDir, 'judge-packet.json');
+
+  writeJsonAtomic(sealedKeyPath, sealedKey);
+  writeJsonAtomic(executionPlanPath, executionPlan);
+  writeJsonAtomic(judgePacketPath, judgePacket);
 
   return {
     lint,
-    sealedKeyPath: path.join(absWorkDir, 'sealed-key.json'),
-    executionPlanPath: path.join(absWorkDir, 'execution-plan.json'),
-    judgePacketPath: path.join(absWorkDir, 'judge-packet.json'),
+    sealedKeyPath,
+    executionPlanPath,
+    judgePacketPath,
     sealedKey,
     executionPlan,
     judgePacket,
   };
 }
 
+export function collectJudgeOutputs({ workDir }) {
+  const absWorkDir = path.resolve(expandTilde(workDir));
+  const sealedKey = readSealedKey(absWorkDir);
+  const copied = [];
+
+  for (const [taskId, entry] of Object.entries(sealedKey.tasks)) {
+    for (const [slot, wsDir, destDir] of [
+      ['X', entry.workspaceX, entry.judgeOutputX],
+      ['Y', entry.workspaceY, entry.judgeOutputY],
+    ]) {
+      const srcOutput = path.join(wsDir, 'output');
+      fs.rmSync(destDir, { recursive: true, force: true });
+      fs.mkdirSync(destDir, { recursive: true });
+      if (fs.existsSync(srcOutput)) {
+        fs.cpSync(srcOutput, destDir, { recursive: true });
+      }
+      copied.push({ taskId, slot, destDir });
+    }
+  }
+  return { workDir: absWorkDir, copied };
+}
+
+const VALID_GUARDRAIL_STATES = new Set(['PASS', 'REGRESSED']);
+
 export function adjudicateAb({ workDir, verdicts, decisionLogPath = null }) {
-  const absWorkDir = path.resolve(workDir);
-  const sealedKey = readJson(path.join(absWorkDir, 'sealed-key.json'));
+  const absWorkDir = path.resolve(expandTilde(workDir));
+  const sealedKey = readSealedKey(absWorkDir);
   const expectedTaskIds = Object.keys(sealedKey.tasks);
+  const expectedSet = new Set(expectedTaskIds);
 
   if (!verdicts || !Array.isArray(verdicts.verdicts)) {
     throw new Error('Verdicts JSON must contain a "verdicts" array.');
   }
 
+  const judgeModel = typeof verdicts.judgeModel === 'string' ? verdicts.judgeModel.trim() : '';
+  if (!judgeModel) {
+    throw new Error('Verdicts JSON must include a non-empty "judgeModel".');
+  }
+
   const byTask = new Map();
   for (const row of verdicts.verdicts) {
-    if (!row.taskId || !['X', 'Y', 'TIE'].includes(row.winner)) {
-      throw new Error(`Invalid verdict row for task "${row.taskId}": winner must be X, Y, or TIE.`);
+    if (!row || !row.taskId || !['X', 'Y', 'TIE'].includes(row.winner)) {
+      throw new Error(`Invalid verdict row for task "${row?.taskId}": winner must be X, Y, or TIE.`);
+    }
+    if (!expectedSet.has(row.taskId)) {
+      throw new Error(`Unknown taskId "${row.taskId}" in A/B verdicts.`);
+    }
+    if (byTask.has(row.taskId)) {
+      throw new Error(`Duplicate verdict row for task "${row.taskId}".`);
+    }
+    const gX = row.guardrails?.X;
+    const gY = row.guardrails?.Y;
+    if (!VALID_GUARDRAIL_STATES.has(gX) || !VALID_GUARDRAIL_STATES.has(gY)) {
+      throw new Error(
+        `Missing or invalid guardrails for task "${row.taskId}": both guardrails.X and guardrails.Y must be PASS or REGRESSED.`
+      );
     }
     byTask.set(row.taskId, row);
   }
@@ -265,7 +369,7 @@ export function adjudicateAb({ workDir, verdicts, decisionLogPath = null }) {
     else ties += 1;
 
     const candidateSlot = mapping.X === 'candidate' ? 'X' : 'Y';
-    const candidateGuardrail = row.guardrails?.[candidateSlot] || 'PASS';
+    const candidateGuardrail = row.guardrails[candidateSlot];
     if (candidateGuardrail !== 'PASS') {
       candidateGuardrailRegressions.push({ taskId, status: candidateGuardrail });
     }
@@ -289,9 +393,9 @@ export function adjudicateAb({ workDir, verdicts, decisionLogPath = null }) {
         : `Candidate did not beat baseline (${candidateWins} wins vs ${baselineWins} losses, ${ties} ties).`;
 
   const report = {
-    version: 1,
+    version: 2,
     skillName: sealedKey.skillName,
-    judgeModel: verdicts.judgeModel || 'unspecified',
+    judgeModel,
     decision,
     reason,
     tally: {
@@ -323,7 +427,7 @@ export function adjudicateAb({ workDir, verdicts, decisionLogPath = null }) {
 function main() {
   const { command, flags } = parseCliArgs(process.argv.slice(2));
   if (!command || command === '--help' || flags.help) {
-    console.log('Usage: skill-ab.mjs <lint-edit|prepare|adjudicate> [options]');
+    console.log('Usage: skill-ab.mjs <lint-edit|prepare|collect-outputs|adjudicate> [options]');
     process.exit(0);
   }
 
@@ -361,6 +465,13 @@ function main() {
         2
       )
     );
+    return;
+  }
+
+  if (command === 'collect-outputs') {
+    const workDir = requireFlag(flags, 'work-dir');
+    const collected = collectJudgeOutputs({ workDir });
+    console.log(JSON.stringify(collected, null, 2));
     return;
   }
 

@@ -12,7 +12,16 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runGit, writeJsonAtomic } from "../../scripts/common.mjs";
+import {
+  appendDecisionRow,
+  assertWithinDir,
+  detectDefaultBranch,
+  ensureFactoryDir,
+  expandTilde,
+  runGit,
+  validateSlug,
+  writeJsonAtomic,
+} from "../../scripts/common.mjs";
 import {
   adjudicateTask,
   buildReviewPacket,
@@ -20,7 +29,7 @@ import {
   validateSeatAssignment,
 } from "../../scripts/task-pipeline.mjs";
 import { enqueueCommit, initQueue, processNextBatch } from "../../scripts/merge-queue.mjs";
-import { adjudicateAb, prepareAbSuite } from "../../scripts/skill-ab.mjs";
+import { adjudicateAb, collectJudgeOutputs, prepareAbSuite } from "../../scripts/skill-ab.mjs";
 import { runFactorySelfCheck } from "../../scripts/factory-check.mjs";
 import type {
   ActiveRepoSnapshot,
@@ -35,14 +44,21 @@ import type {
   RejectedQueueItem,
   RepoEntry,
   ReviewerSummary,
+  ReviewerVerdictDetail,
   SkillAbSnapshot,
+  TaskDetailPayload,
   TaskSnapshot,
+  TaskSubmissionDetail,
 } from "./types.js";
 
 interface RegistryFile {
   version: 1;
   activeRepo: string | null;
   repos: RepoEntry[];
+}
+
+function resolveUserPath(inputPath: string): string {
+  return resolve(expandTilde(inputPath));
 }
 
 function safeReadJson<T>(filePath: string): T | null {
@@ -75,15 +91,17 @@ function parseDesignPrinciples(markdown: string): {
   const sections = markdown.split(/^##\s+/m).slice(1);
   for (const sec of sections) {
     const firstLine = sec.split(/\r?\n/)[0]?.trim() ?? "";
-    const match = firstLine.match(/^(DP-\d+)\s*:\s*(.+)$/);
+    const match = firstLine.match(
+      /^(?:\*\*|__)?(DP-\d+)(?:\*\*|__)?\s*(?::|—|–|-)\s*(?:\*\*|__)?(.+?)(?:\*\*|__)?$/,
+    );
     if (!match) continue;
     const field = (label: string) => {
-      const rx = new RegExp(`^\\s*-\\s*\\*\\*${label}:\\*\\*\\s*(.+)$`, "mi");
+      const rx = new RegExp(`^\\s*[-*]\\s*\\*\\*${label}:?\\*\\*:?\\s*(.+)$`, "mi");
       return sec.match(rx)?.[1]?.trim() ?? "";
     };
     cards.push({
       id: match[1]!,
-      title: match[2]!,
+      title: match[2]!.trim(),
       status: field("Status") || "draft",
       scope: field("Scope") || "repository",
       rule: field("Rule"),
@@ -95,13 +113,35 @@ function parseDesignPrinciples(markdown: string): {
   return { cards, referenceCaseCount: rcMatches ? rcMatches.length : 0 };
 }
 
+function splitMarkdownTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const cells: string[] = [];
+  let cur = "";
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+    } else if (trimmed[i] === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += trimmed[i]!;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
 function parseProjectGoals(markdown: string): GoalRow[] {
   const rows: GoalRow[] = [];
   let currentSubsystem = "Overall";
+  let colMap: Record<string, number> | null = null;
+
   for (const line of markdown.split(/\r?\n/)) {
     const heading = line.match(/^##\s+(.+)$/);
     if (heading) {
       const name = heading[1]!.trim();
+      colMap = null;
       if (/measurement conditions|latest measurements/i.test(name)) {
         currentSubsystem = "__SKIP__";
       } else {
@@ -110,28 +150,52 @@ function parseProjectGoals(markdown: string): GoalRow[] {
       continue;
     }
     if (currentSubsystem === "__SKIP__") continue;
-    if (!line.trim().startsWith("|")) continue;
-    const cols = line
-      .trim()
-      .replace(/^\|/, "")
-      .replace(/\|$/, "")
-      .split("|")
-      .map((c) => c.trim());
-    if (cols.length < 9) continue;
-    const id = cols[0] ?? "";
-    if (!id || id === "ID" || /^[-:]+$/.test(id)) continue;
+    if (!line.trim().startsWith("|")) {
+      colMap = null;
+      continue;
+    }
+
+    const cols = splitMarkdownTableRow(line);
+    if (cols.length < 4) continue;
+    const first = cols[0] ?? "";
+    if (!first || /^[-:]+$/.test(first)) continue;
+
+    if (/^id$/i.test(first)) {
+      const nextMap: Record<string, number> = { id: 0 };
+      cols.forEach((col, idx) => {
+        const lower = col.toLowerCase();
+        if (lower === "id") nextMap.id = idx;
+        else if (lower.includes("type")) nextMap.type = idx;
+        else if (lower === "goal" || lower.includes("objective")) nextMap.goal = idx;
+        else if (lower.includes("metric")) nextMap.metric = idx;
+        else if (lower.includes("baseline")) nextMap.baseline = idx;
+        else if (lower.includes("target")) nextMap.target = idx;
+        else if (lower.includes("status")) nextMap.status = idx;
+      });
+      colMap = nextMap;
+      continue;
+    }
+
+    const idx = (key: string, fallback: number) =>
+      colMap && colMap[key] !== undefined ? colMap[key]! : fallback;
+
+    const statusIdx = colMap?.status !== undefined ? colMap.status : cols.length - 1;
     rows.push({
-      id,
+      id: cols[idx("id", 0)] ?? "",
       subsystem: currentSubsystem,
-      type: cols[1] ?? "",
-      goal: cols[2] ?? "",
-      metric: cols[3] ?? "",
-      baseline: cols[4] ?? "",
-      target: cols[5] ?? "",
-      status: cols[8] ?? "",
+      type: cols[idx("type", 1)] ?? "",
+      goal: cols[idx("goal", 2)] ?? "",
+      metric: cols[idx("metric", 3)] ?? "",
+      baseline: cols[idx("baseline", 4)] ?? "",
+      target: cols[idx("target", 5)] ?? "",
+      status: cols[statusIdx] ?? "",
     });
   }
   return rows;
+}
+
+function unescapeTsvDisplayCell(raw: string): string {
+  return raw.replace(/^'(?=[=+\-@"])/, "");
 }
 
 function parseDecisionsTsv(filePath: string): DecisionRow[] {
@@ -143,7 +207,14 @@ function parseDecisionsTsv(filePath: string): DecisionRow[] {
   for (const line of lines.slice(1)) {
     const [ts = "", phase = "", decision = "", why = "", evidence = "", result = ""] =
       line.split("\t");
-    rows.push({ ts, phase, decision, why, evidence, result });
+    rows.push({
+      ts: unescapeTsvDisplayCell(ts),
+      phase: unescapeTsvDisplayCell(phase),
+      decision: unescapeTsvDisplayCell(decision),
+      why: unescapeTsvDisplayCell(why),
+      evidence: unescapeTsvDisplayCell(evidence),
+      result: unescapeTsvDisplayCell(result),
+    });
   }
   return rows.reverse();
 }
@@ -155,14 +226,18 @@ export class FactoryStore {
   private readonly registryPath: string;
 
   constructor(opts: { dataDir: string; pluginRoot?: string; pstackDir?: string }) {
-    this.dataDir = resolve(opts.dataDir);
-    this.pluginRoot = opts.pluginRoot ? resolve(opts.pluginRoot) : resolvePluginRoot();
+    this.dataDir = resolveUserPath(opts.dataDir);
+    this.pluginRoot = opts.pluginRoot ? resolveUserPath(opts.pluginRoot) : resolvePluginRoot();
     this.pstackDir =
       opts.pstackDir ??
       process.env.PSTACK_PLUGIN_DIR ??
       join(homedir(), ".gemini", "config", "plugins", "pstack");
     this.registryPath = join(this.dataDir, "registry.json");
     mkdirSync(this.dataDir, { recursive: true });
+  }
+
+  hasExistingDemoSandbox(): boolean {
+    return existsSync(join(this.dataDir, "demo-sandbox", ".git"));
   }
 
   getPstackHealth(): PstackHealth {
@@ -188,11 +263,15 @@ export class FactoryStore {
   private loadRegistry(): RegistryFile {
     const existing = safeReadJson<RegistryFile>(this.registryPath);
     if (existing && Array.isArray(existing.repos)) {
-      const validRepos = existing.repos.filter((r) => existsSync(r.path));
+      const validRepos = existing.repos.filter(
+        (r) => existsSync(r.path) && existsSync(join(r.path, ".git")),
+      );
       return {
         version: 1,
         activeRepo:
-          existing.activeRepo && existsSync(existing.activeRepo)
+          existing.activeRepo &&
+          existsSync(existing.activeRepo) &&
+          existsSync(join(existing.activeRepo, ".git"))
             ? existing.activeRepo
             : (validRepos[0]?.path ?? null),
         repos: validRepos,
@@ -214,9 +293,12 @@ export class FactoryStore {
   }
 
   addRepo(repoPath: string, isDemo = false): RepoEntry {
-    const absPath = resolve(repoPath);
+    const absPath = resolveUserPath(repoPath);
     if (!existsSync(absPath) || !statSync(absPath).isDirectory()) {
       throw new Error(`Directory does not exist: ${absPath}`);
+    }
+    if (!existsSync(join(absPath, ".git"))) {
+      throw new Error(`Not a git repository: ${absPath}. Initialize git first (git init).`);
     }
     const reg = this.loadRegistry();
     const existing = reg.repos.find((r) => r.path === absPath);
@@ -238,7 +320,7 @@ export class FactoryStore {
   }
 
   removeRepo(repoPath: string): void {
-    const absPath = resolve(repoPath);
+    const absPath = resolveUserPath(repoPath);
     const reg = this.loadRegistry();
     reg.repos = reg.repos.filter((r) => r.path !== absPath);
     if (reg.activeRepo === absPath) {
@@ -248,7 +330,7 @@ export class FactoryStore {
   }
 
   setActiveRepo(repoPath: string): void {
-    const absPath = resolve(repoPath);
+    const absPath = resolveUserPath(repoPath);
     const reg = this.loadRegistry();
     if (!reg.repos.some((r) => r.path === absPath)) {
       this.addRepo(absPath);
@@ -260,17 +342,25 @@ export class FactoryStore {
 
   installTemplates(
     repoPath: string,
-    opts: { prePushHook?: boolean; matrixWorkflow?: boolean },
+    opts: { prePushHook?: boolean; matrixWorkflow?: boolean; force?: boolean },
   ): { installed: string[] } {
-    const absPath = resolve(repoPath);
+    const absPath = resolveUserPath(repoPath);
+    if (!existsSync(join(absPath, ".git"))) {
+      throw new Error(`Not a git repository: ${absPath}`);
+    }
     const installed: string[] = [];
     if (opts.prePushHook) {
       const hookDir = join(absPath, ".git", "hooks");
-      if (!existsSync(join(absPath, ".git"))) {
-        throw new Error(`Not a git repository: ${absPath}`);
-      }
       mkdirSync(hookDir, { recursive: true });
       const dest = join(hookDir, "pre-push");
+      if (existsSync(dest) && !opts.force) {
+        const existingContent = readFileSync(dest, "utf8");
+        if (!existingContent.includes("PSTACK_FACTORY_QUEUE_TICKET")) {
+          throw new Error(
+            `CUSTOM_HOOK_EXISTS: Existing custom .git/hooks/pre-push detected at ${dest}. Confirm overwrite to replace it.`,
+          );
+        }
+      }
       copyFileSync(join(this.pluginRoot, "templates", "pre-push-no-direct-main.sh"), dest);
       chmodSync(dest, 0o755);
       installed.push(dest);
@@ -285,11 +375,211 @@ export class FactoryStore {
     return { installed };
   }
 
+  bootstrapJudgmentDocs(
+    repoPath: string,
+    opts: { principles?: boolean; goals?: boolean },
+  ): { created: string[] } {
+    const absPath = resolveUserPath(repoPath);
+    if (!existsSync(join(absPath, ".git"))) {
+      throw new Error(`Not a git repository: ${absPath}`);
+    }
+    ensureFactoryDir(absPath);
+    const docsDir = join(absPath, "docs");
+    mkdirSync(docsDir, { recursive: true });
+    const created: string[] = [];
+
+    const principlesPath = join(docsDir, "design-principles.md");
+    if (opts.principles && !existsSync(principlesPath)) {
+      writeFileSync(
+        principlesPath,
+        [
+          "# Design principles",
+          "",
+          "Priority when principles conflict: DP-1 overrides later principles until updated.",
+          "",
+          "## DP-1: Encode recurring mechanical rules in code and tests",
+          "- **Status:** draft",
+          "- **Scope:** whole repository",
+          "- **Rule:** Move repeated mechanical mistakes into types, lints, hooks, or tests instead of prompt prose.",
+          "- **Reject:** Appending procedural checklists to skill files.",
+          "- **Enforcement:** automated test suite + pre-push hook",
+          "",
+          "## Reference cases",
+          "",
+          "| ID | Task | Expected decision | Evidence |",
+          "| --- | --- | --- | --- |",
+          "| RC-1 | Fix recurring schema bug | Add runtime validation + regression test (DP-1) | pending |",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      created.push(principlesPath);
+    }
+
+    const goalsPath = join(docsDir, "project-goals.md");
+    if (opts.goals && !existsSync(goalsPath)) {
+      writeFileSync(
+        goalsPath,
+        [
+          "# Project goals",
+          "",
+          "Priority: G-1 first.",
+          "",
+          "## Overall project",
+          "",
+          "| ID | Type | Goal | Metric and unit | Baseline | Target and deadline | Measurement | Kill criteria | Status |",
+          "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+          "| G-1 | guardrail | Keep main green across Linux, macOS, and Windows | broken main builds (count) | 0 | 0 always | 3-OS merge queue matrix | halt queue on red main | met |",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      created.push(goalsPath);
+    }
+
+    if (created.length > 0) {
+      appendDecisionRow(join(absPath, ".pstack-factory", "decisions.tsv"), {
+        phase: "docs-bootstrap",
+        decision: `Bootstrapped ${created.map((p) => basename(p)).join(", ")}`,
+        why: "Seed judgment documents before autonomous work",
+        evidence: created.map((p) => basename(p)).join(","),
+        result: "ready",
+      });
+    }
+
+    return { created };
+  }
+
+  getTaskDetail(repoPath: string, taskId: string): TaskDetailPayload {
+    const absPath = resolveUserPath(repoPath);
+    const safeId = validateSlug(taskId, "task-id");
+    const tasksRoot = join(absPath, ".pstack-factory", "tasks");
+    const taskDir = assertWithinDir(tasksRoot, join(tasksRoot, safeId), "taskDir");
+
+    const briefCandidates = [
+      join(taskDir, "brief.md"),
+      join(taskDir, "review", "brief.md"),
+      join(taskDir, "prompt-alpha.md"),
+    ];
+    let brief = "";
+    for (const cand of briefCandidates) {
+      if (existsSync(cand)) {
+        brief = readFileSync(cand, "utf8");
+        break;
+      }
+    }
+
+    const packetCandidates = [
+      join(taskDir, "review", "review-packet.json"),
+      join(taskDir, "review-packet.json"),
+    ];
+    let packet: {
+      submissions?: Array<{
+        label: string;
+        commitSha: string;
+        commitCount?: number;
+        diffStat?: string;
+        diffFile?: string;
+      }>;
+    } | null = null;
+    for (const cand of packetCandidates) {
+      if (existsSync(cand)) {
+        packet = safeReadJson(cand);
+        break;
+      }
+    }
+
+    const MAX_PREVIEW_CHARS = 12000;
+    const submissions: TaskSubmissionDetail[] = (packet?.submissions ?? []).map((sub) => {
+      let diffPreview = "";
+      let diffTruncated = false;
+      if (sub.diffFile && existsSync(sub.diffFile)) {
+        const full = readFileSync(sub.diffFile, "utf8");
+        if (full.length > MAX_PREVIEW_CHARS) {
+          diffPreview = `${full.slice(0, MAX_PREVIEW_CHARS)}\n... [truncated]`;
+          diffTruncated = true;
+        } else {
+          diffPreview = full;
+        }
+      }
+      return {
+        label: sub.label,
+        commitSha: sub.commitSha,
+        commitCount: sub.commitCount ?? 1,
+        diffStat: sub.diffStat ?? "",
+        diffPreview,
+        diffTruncated,
+      };
+    });
+
+    const loadVerdict = (
+      seat: "reviewer1" | "reviewer2",
+      fileName: string,
+    ): ReviewerVerdictDetail | null => {
+      const raw = safeReadJson<{
+        model?: string;
+        preferred?: string;
+        submissions?: Record<
+          string,
+          {
+            status?: string;
+            score?: number;
+            commandsRun?: string[];
+            blockingFindings?: string[];
+            notes?: string;
+          }
+        >;
+      }>(join(taskDir, fileName));
+      if (!raw || !raw.submissions) return null;
+      const mapped: ReviewerVerdictDetail["submissions"] = {};
+      for (const [label, v] of Object.entries(raw.submissions)) {
+        mapped[label] = {
+          status: v.status ?? "UNKNOWN",
+          score: Number(v.score) || 0,
+          commandsRun: Array.isArray(v.commandsRun) ? v.commandsRun.map(String) : [],
+          blockingFindings: Array.isArray(v.blockingFindings)
+            ? v.blockingFindings.map(String)
+            : [],
+          notes: typeof v.notes === "string" ? v.notes : "",
+        };
+      }
+      return {
+        seat,
+        model: raw.model ?? "unknown",
+        preferred: raw.preferred ?? null,
+        submissions: mapped,
+      };
+    };
+
+    return {
+      taskId: safeId,
+      brief,
+      submissions,
+      verdicts: {
+        reviewer1: loadVerdict("reviewer1", "verdict-reviewer-1.json"),
+        reviewer2: loadVerdict("reviewer2", "verdict-reviewer-2.json"),
+      },
+    };
+  }
+
   inspectRepo(repoPath: string): ActiveRepoSnapshot {
-    const absPath = resolve(repoPath);
+    const absPath = resolveUserPath(repoPath);
     const reg = this.loadRegistry();
     const regEntry = reg.repos.find((r) => r.path === absPath);
     const isGitRepo = existsSync(join(absPath, ".git"));
+
+    const queueStatePath = join(absPath, ".pstack-factory", "queue", "state.json");
+    const rawQueue = safeReadJson<{
+      mainBranch?: string;
+      maxBatchSize?: number;
+      batchesRun?: number;
+      pending?: PendingQueueItem[];
+      landed?: LandedBatch[];
+      rejected?: RejectedQueueItem[];
+    }>(queueStatePath);
+
+    const detectedBranch = isGitRepo ? detectDefaultBranch(absPath) : "main";
+    const targetMainBranch = rawQueue?.mainBranch ?? detectedBranch;
 
     let branch = "n/a";
     let mainSha = "";
@@ -300,7 +590,7 @@ export class FactoryStore {
         branch = "detached";
       }
       try {
-        mainSha = runGit(absPath, ["rev-parse", "--short=10", "main"]);
+        mainSha = runGit(absPath, ["rev-parse", "--short=10", targetMainBranch]);
       } catch {
         try {
           mainSha = runGit(absPath, ["rev-parse", "--short=10", "HEAD"]);
@@ -320,21 +610,10 @@ export class FactoryStore {
       : { cards: [], referenceCaseCount: 0 };
     const goals = hasGoals ? parseProjectGoals(readFileSync(goalsPath, "utf8")) : [];
 
-    // Queue state
-    const queueStatePath = join(absPath, ".pstack-factory", "queue", "state.json");
-    const rawQueue = safeReadJson<{
-      mainBranch?: string;
-      maxBatchSize?: number;
-      batchesRun?: number;
-      pending?: PendingQueueItem[];
-      landed?: LandedBatch[];
-      rejected?: RejectedQueueItem[];
-    }>(queueStatePath);
-
     const queue: QueueSnapshot = rawQueue
       ? {
           initialized: true,
-          mainBranch: rawQueue.mainBranch ?? "main",
+          mainBranch: targetMainBranch,
           maxBatchSize: rawQueue.maxBatchSize ?? 3,
           batchesRun: rawQueue.batchesRun ?? 0,
           pending: rawQueue.pending ?? [],
@@ -343,7 +622,7 @@ export class FactoryStore {
         }
       : {
           initialized: false,
-          mainBranch: "main",
+          mainBranch: targetMainBranch,
           maxBatchSize: 3,
           batchesRun: 0,
           pending: [],
@@ -355,103 +634,125 @@ export class FactoryStore {
     const landedTaskIds = new Set(queue.landed.flatMap((b) => b.commits.map((c) => c.taskId)));
     const evictedTaskIds = new Set(queue.rejected.map((r) => r.taskId));
 
-    // Tasks
+    // Tasks (union of private/tasks and tasks directories)
     const tasksDir = join(absPath, ".pstack-factory", "tasks");
-    const tasks: TaskSnapshot[] = [];
+    const privateTasksDir = join(absPath, ".pstack-factory", "private", "tasks");
+    const taskNames = new Set<string>();
+    if (existsSync(privateTasksDir)) {
+      for (const name of readdirSync(privateTasksDir)) taskNames.add(name);
+    }
     if (existsSync(tasksDir)) {
-      for (const name of readdirSync(tasksDir)) {
-        const dir = join(tasksDir, name);
-        const manifest = safeReadJson<{
+      for (const name of readdirSync(tasksDir)) taskNames.add(name);
+    }
+
+    const tasks: TaskSnapshot[] = [];
+    for (const name of taskNames) {
+      const dir = join(tasksDir, name);
+      const privDir = join(privateTasksDir, name);
+      const manifest =
+        safeReadJson<{
+          taskId: string;
+          engine: EngineKind;
+          baseSha: string;
+          seats: { builderA: string; builderB: string; reviewer1: string; reviewer2: string };
+          createdAt: string;
+        }>(join(privDir, "manifest.json")) ??
+        safeReadJson<{
           taskId: string;
           engine: EngineKind;
           baseSha: string;
           seats: { builderA: string; builderB: string; reviewer1: string; reviewer2: string };
           createdAt: string;
         }>(join(dir, "manifest.json"));
-        if (!manifest) continue;
+      if (!manifest) continue;
 
-        let seatsValid = false;
-        try {
-          validateSeatAssignment(manifest.seats);
-          seatsValid = true;
-        } catch {
-          seatsValid = false;
-        }
+      let seatsValid = false;
+      try {
+        validateSeatAssignment(manifest.seats);
+        seatsValid = true;
+      } catch {
+        seatsValid = false;
+      }
 
-        const hasPacket = existsSync(join(dir, "review-packet.json"));
-        const admissionPath = join(dir, "admission.json");
-        const admission = safeReadJson<{
-          winnerSeat?: string;
-          winningSubmission?: string;
-          commitSha?: string;
-          combinedScore?: number;
-          verdicts?: {
-            reviewer1?: {
-              model: string;
-              status: string;
-              score: number;
-              commandsRun?: string[];
-              blockingFindings?: string[];
-            };
-            reviewer2?: {
-              model: string;
-              status: string;
-              score: number;
-              commandsRun?: string[];
-              blockingFindings?: string[];
-            };
-          };
-        }>(admissionPath);
-
-        const toRev = (
-          v?: {
+      const hasPacket =
+        existsSync(join(dir, "review", "review-packet.json")) ||
+        existsSync(join(dir, "review-packet.json"));
+      const hasBothVerdicts =
+        existsSync(join(dir, "verdict-reviewer-1.json")) &&
+        existsSync(join(dir, "verdict-reviewer-2.json"));
+      const admissionPath = join(dir, "admission.json");
+      const admission = safeReadJson<{
+        winnerSeat?: string;
+        winningSubmission?: string;
+        commitSha?: string;
+        combinedScore?: number;
+        verdicts?: {
+          reviewer1?: {
             model: string;
             status: string;
             score: number;
             commandsRun?: string[];
             blockingFindings?: string[];
-          } | null,
-        ): ReviewerSummary | null =>
-          v
-            ? {
-                model: v.model,
-                status: v.status,
-                score: v.score,
-                commandsCount: v.commandsRun?.length ?? 0,
-                blockingCount: v.blockingFindings?.length ?? 0,
-              }
-            : null;
+          };
+          reviewer2?: {
+            model: string;
+            status: string;
+            score: number;
+            commandsRun?: string[];
+            blockingFindings?: string[];
+          };
+        };
+      }>(admissionPath);
 
-        let stage: TaskSnapshot["stage"] = "building";
-        if (landedTaskIds.has(manifest.taskId)) stage = "landed";
-        else if (evictedTaskIds.has(manifest.taskId)) stage = "evicted";
-        else if (pendingTaskIds.has(manifest.taskId)) stage = "queued";
-        else if (admission) stage = "admitted";
-        else if (hasPacket) stage = "reviewing";
+      const toRev = (
+        v?: {
+          model: string;
+          status: string;
+          score: number;
+          commandsRun?: string[];
+          blockingFindings?: string[];
+        } | null,
+      ): ReviewerSummary | null =>
+        v
+          ? {
+              model: v.model,
+              status: v.status,
+              score: v.score,
+              commandsCount: v.commandsRun?.length ?? 0,
+              blockingCount: v.blockingFindings?.length ?? 0,
+            }
+          : null;
 
-        tasks.push({
-          taskId: manifest.taskId,
-          engine: manifest.engine,
-          baseSha: manifest.baseSha.slice(0, 10),
-          seats: manifest.seats,
-          seatsValid,
-          createdAt: manifest.createdAt,
-          stage,
-          hasPacket,
-          hasAdmission: Boolean(admission),
-          winnerSeat: admission?.winnerSeat ?? null,
-          winningSubmission: admission?.winningSubmission ?? null,
-          commitSha: admission?.commitSha ? admission.commitSha.slice(0, 10) : null,
-          combinedScore: admission?.combinedScore ?? null,
-          reviewers: {
-            reviewer1: toRev(admission?.verdicts?.reviewer1),
-            reviewer2: toRev(admission?.verdicts?.reviewer2),
-          },
-          admissionPath: admission ? admissionPath : null,
-        });
-      }
-      tasks.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      let stage: TaskSnapshot["stage"] = "building";
+      if (landedTaskIds.has(manifest.taskId)) stage = "landed";
+      else if (pendingTaskIds.has(manifest.taskId)) stage = "queued";
+      else if (evictedTaskIds.has(manifest.taskId)) stage = "evicted";
+      else if (admission) stage = "admitted";
+      else if (hasBothVerdicts) stage = "rejected";
+      else if (hasPacket) stage = "reviewing";
+
+      tasks.push({
+        taskId: manifest.taskId,
+        engine: manifest.engine,
+        baseSha: manifest.baseSha.slice(0, 10),
+        seats: manifest.seats,
+        seatsValid,
+        createdAt: manifest.createdAt,
+        stage,
+        hasPacket,
+        hasAdmission: Boolean(admission),
+        winnerSeat: admission?.winnerSeat ?? null,
+        winningSubmission: admission?.winningSubmission ?? null,
+        commitSha: admission?.commitSha ? admission.commitSha.slice(0, 10) : null,
+        combinedScore: admission?.combinedScore ?? null,
+        reviewers: {
+          reviewer1: toRev(admission?.verdicts?.reviewer1),
+          reviewer2: toRev(admission?.verdicts?.reviewer2),
+        },
+        admissionPath: admission ? admissionPath : null,
+      });
     }
+    tasks.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
     // Skill A/B runs
     const abDir = join(absPath, ".pstack-factory", "skill-ab");
@@ -506,9 +807,11 @@ export class FactoryStore {
     const decisions = parseDecisionsTsv(join(absPath, ".pstack-factory", "decisions.tsv"));
 
     const prePushPath = join(absPath, ".git", "hooks", "pre-push");
+    const prePushExists = existsSync(prePushPath);
     const hasPrePushHook =
-      existsSync(prePushPath) &&
+      prePushExists &&
       readFileSync(prePushPath, "utf8").includes("PSTACK_FACTORY_QUEUE_TICKET");
+    const hasCustomPrePushHook = prePushExists && !hasPrePushHook;
     const hasMatrixWorkflow = existsSync(
       join(absPath, ".github", "workflows", "merge-queue-matrix.yml"),
     );
@@ -521,6 +824,7 @@ export class FactoryStore {
       branch,
       mainSha,
       hasPrePushHook,
+      hasCustomPrePushHook,
       hasMatrixWorkflow,
       principlesFile: hasPrinciples ? principlesPath : null,
       goalsFile: hasGoals ? goalsPath : null,
@@ -546,7 +850,7 @@ export class FactoryStore {
 
   async createDemoSandbox(): Promise<ActiveRepoSnapshot> {
     const demoDir = join(this.dataDir, "demo-sandbox");
-    rmSync(demoDir, { recursive: true, force: true });
+    rmSync(demoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
     mkdirSync(demoDir, { recursive: true });
 
     runGit(demoDir, ["init", "-b", "main"]);
@@ -575,11 +879,11 @@ export class FactoryStore {
         "## DP-2: Isolate concurrent builders behind a wall before review",
         "- **Status:** confirmed",
         "- **Scope:** `.pstack-factory/tasks/`",
-        "- **Rule:** Assign Builder A and Builder B separate git worktrees and blind prompts.",
+        "- **Rule:** Assign Builder A and Builder B isolated clones and blind prompts.",
         "- **Reject:** Sharing a branch or letting one builder inspect another builder's diff.",
         "- **Why:** Independent solutions surface design blind spots.",
         "- **Evidence:** `scripts/task-pipeline.mjs`",
-        "- **Enforcement:** worktree isolation + blinded packet generator",
+        "- **Enforcement:** isolated clones + blinded review packet generator",
         "- **Exceptions:** none",
         "",
         "## DP-3: Land to main only through cross-OS verified queue batches",
@@ -589,7 +893,7 @@ export class FactoryStore {
         "- **Reject:** Direct pushes to main or unqueued PR merges.",
         "- **Why:** Bisection evicts broken commits without halting healthy throughput.",
         "- **Evidence:** `scripts/merge-queue.mjs`",
-        "- **Enforcement:** `pre-push-no-direct-main.sh` + 3-OS receipts",
+        "- **Enforcement:** `pre-push-no-direct-main.sh` + signed 3-OS receipts",
         "- **Exceptions:** none",
         "",
         "## Reference cases",
@@ -672,8 +976,20 @@ export class FactoryStore {
         reviewerSeat: "reviewer1",
         model: seats.reviewer1,
         submissions: {
-          "submission-1": { status: "PASS", score: scoreA, commandsRun: ["npm test"], blockingFindings: [] },
-          "submission-2": { status: "PASS", score: scoreA - 2, commandsRun: ["npm test"], blockingFindings: [] },
+          "submission-1": {
+            status: "PASS",
+            score: scoreA,
+            commandsRun: ["npm test"],
+            blockingFindings: [],
+            notes: "Clean implementation aligned with DP-1 and DP-2.",
+          },
+          "submission-2": {
+            status: "PASS",
+            score: scoreA - 2,
+            commandsRun: ["npm test"],
+            blockingFindings: [],
+            notes: "Valid alternative with extra comment noise.",
+          },
         },
         preferred: "submission-1",
       });
@@ -681,8 +997,20 @@ export class FactoryStore {
         reviewerSeat: "reviewer2",
         model: seats.reviewer2,
         submissions: {
-          "submission-1": { status: "PASS", score: scoreA, commandsRun: ["npm test"], blockingFindings: [] },
-          "submission-2": { status: "PASS", score: scoreA - 1, commandsRun: ["npm test"], blockingFindings: [] },
+          "submission-1": {
+            status: "PASS",
+            score: scoreA,
+            commandsRun: ["npm test"],
+            blockingFindings: [],
+            notes: "Zero blocking findings; deterministic output verified.",
+          },
+          "submission-2": {
+            status: "PASS",
+            score: scoreA - 1,
+            commandsRun: ["npm test"],
+            blockingFindings: [],
+            notes: "Acceptable fallback.",
+          },
         },
         preferred: "submission-1",
       });
@@ -690,7 +1018,6 @@ export class FactoryStore {
       return res.admissionPath!;
     };
 
-    // 3 tasks enter batch 1: perf-posix-cache breaks on Windows and gets bisected out!
     const adm1 = runAdmitted("feat-cursor-paging", "feature", "paging.mjs", "export const page = 1;\n", 9);
     const adm2 = runAdmitted(
       "perf-posix-cache",
@@ -727,17 +1054,23 @@ export class FactoryStore {
       },
     });
 
-    // Queue one more admitted commit so user sees a live pending batch slot (1/3)
     const adm4 = runAdmitted("feat-retry-jitter", "feature", "retry.mjs", "export const jitter = 0.2;\n", 9);
     enqueueCommit({ repoDir: demoDir, admissionPath: adm4 });
 
-    // Create 2 realistic blind skill A/B runs (one SHIP, one DROP)
     const tmpSkills = join(demoDir, ".pstack-factory", "tmp-skills");
     mkdirSync(tmpSkills, { recursive: true });
     const dpBase = join(tmpSkills, "dp-base.md");
     const dpCand = join(tmpSkills, "dp-cand.md");
-    writeFileSync(dpBase, "---\nname: design-principles\ndescription: Principles baseline.\n---\n# Principles\nCheck DP cards.\n", "utf8");
-    writeFileSync(dpCand, "---\nname: design-principles\ndescription: Principles with conflict priority.\n---\n# Principles\nCheck DP cards and explicit priority table.\n", "utf8");
+    writeFileSync(
+      dpBase,
+      "---\nname: design-principles\ndescription: Principles baseline.\n---\n# Principles\nCheck DP cards.\n",
+      "utf8",
+    );
+    writeFileSync(
+      dpCand,
+      "---\nname: design-principles\ndescription: Principles with conflict priority.\n---\n# Principles\nCheck DP cards and explicit priority table.\n",
+      "utf8",
+    );
 
     const tasks3 = [
       { id: "orders-boundary", prompt: "Refactor order refund writes to call the orders service." },
@@ -752,17 +1085,33 @@ export class FactoryStore {
       baselinePath: dpBase,
       candidatePath: dpCand,
       tasks: tasks3,
-      deterministicFlip: () => true, // X = candidate
+      deterministicFlip: () => true,
     });
+    collectJudgeOutputs({ workDir: run1Dir });
     adjudicateAb({
       workDir: run1Dir,
       decisionLogPath: join(demoDir, ".pstack-factory", "decisions.tsv"),
       verdicts: {
         judgeModel: "gpt-5.4",
         verdicts: [
-          { taskId: "orders-boundary", winner: "X", guardrails: { X: "PASS", Y: "PASS" }, rationale: "Resolved DP-1 vs DP-3 conflict cleanly." },
-          { taskId: "webhook-idempotency", winner: "X", guardrails: { X: "PASS", Y: "PASS" }, rationale: "Kept idempotency invariant without extra layer." },
-          { taskId: "config-loader", winner: "X", guardrails: { X: "PASS", Y: "PASS" }, rationale: "Failed fast at system boundary." },
+          {
+            taskId: "orders-boundary",
+            winner: "X",
+            guardrails: { X: "PASS", Y: "PASS" },
+            rationale: "Resolved DP-1 vs DP-3 conflict cleanly.",
+          },
+          {
+            taskId: "webhook-idempotency",
+            winner: "X",
+            guardrails: { X: "PASS", Y: "PASS" },
+            rationale: "Kept idempotency invariant without extra layer.",
+          },
+          {
+            taskId: "config-loader",
+            winner: "X",
+            guardrails: { X: "PASS", Y: "PASS" },
+            rationale: "Failed fast at system boundary.",
+          },
         ],
       },
     });
@@ -774,17 +1123,33 @@ export class FactoryStore {
       baselinePath: dpBase,
       candidatePath: dpCand,
       tasks: tasks3,
-      deterministicFlip: () => true, // X = candidate
+      deterministicFlip: () => true,
     });
+    collectJudgeOutputs({ workDir: run2Dir });
     adjudicateAb({
       workDir: run2Dir,
       decisionLogPath: join(demoDir, ".pstack-factory", "decisions.tsv"),
       verdicts: {
         judgeModel: "claude-opus-4.6",
         verdicts: [
-          { taskId: "orders-boundary", winner: "Y", guardrails: { X: "PASS", Y: "PASS" }, rationale: "Baseline brief stayed shorter and sharper." },
-          { taskId: "webhook-idempotency", winner: "X", guardrails: { X: "REGRESSED", Y: "PASS" }, rationale: "Candidate skipped baseline measurement." },
-          { taskId: "config-loader", winner: "Y", guardrails: { X: "PASS", Y: "PASS" }, rationale: "Baseline checked tier-1 source directly." },
+          {
+            taskId: "orders-boundary",
+            winner: "Y",
+            guardrails: { X: "PASS", Y: "PASS" },
+            rationale: "Baseline brief stayed shorter and sharper.",
+          },
+          {
+            taskId: "webhook-idempotency",
+            winner: "X",
+            guardrails: { X: "REGRESSED", Y: "PASS" },
+            rationale: "Candidate skipped baseline measurement.",
+          },
+          {
+            taskId: "config-loader",
+            winner: "Y",
+            guardrails: { X: "PASS", Y: "PASS" },
+            rationale: "Baseline checked tier-1 source directly.",
+          },
         ],
       },
     });

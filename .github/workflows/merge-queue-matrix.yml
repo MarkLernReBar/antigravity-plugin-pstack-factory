@@ -1,4 +1,5 @@
 name: pstack Factory Merge Queue Matrix
+run-name: "mq:${{ inputs.batch_id || github.ref_name }}:${{ inputs.commit_sha || github.sha }}"
 
 on:
   push:
@@ -15,11 +16,6 @@ on:
         description: 'Merge queue batch identifier'
         required: false
         default: ''
-        type: string
-      test_command:
-        description: 'Repository test command to execute on each OS'
-        required: false
-        default: 'npm ci && npm run typecheck && npm test && node scripts/factory-check.mjs --plugin-only'
         type: string
 
 concurrency:
@@ -59,44 +55,63 @@ jobs:
       - name: Assert exact commit SHA and sanitize batch ID
         id: meta
         shell: bash
+        env:
+          INPUT_COMMIT_SHA: ${{ inputs.commit_sha }}
+          FALLBACK_SHA: ${{ github.sha }}
+          INPUT_BATCH_ID: ${{ inputs.batch_id }}
+          FALLBACK_REF: ${{ github.ref_name }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
         run: |
-          EXPECTED="${{ inputs.commit_sha || github.sha }}"
+          set -euo pipefail
+          EXPECTED="${INPUT_COMMIT_SHA:-$FALLBACK_SHA}"
+          if [[ ! "$EXPECTED" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "Invalid commit SHA format" >&2
+            exit 1
+          fi
           ACTUAL="$(git rev-parse HEAD)"
           if [ "$ACTUAL" != "$EXPECTED" ]; then
             echo "SHA mismatch: expected $EXPECTED, got $ACTUAL" >&2
             exit 1
           fi
-          RAW_BATCH="${{ inputs.batch_id || github.ref_name }}"
-          SAFE_BATCH="${RAW_BATCH//\//-}"
-          echo "sha=$ACTUAL" >> "$GITHUB_OUTPUT"
-          echo "batch_id=$RAW_BATCH" >> "$GITHUB_OUTPUT"
-          echo "safe_batch=$SAFE_BATCH" >> "$GITHUB_OUTPUT"
-          echo "Verified exact commit SHA: $ACTUAL on ${{ matrix.platform }}"
+          RAW_BATCH="${INPUT_BATCH_ID:-$FALLBACK_REF}"
+          SAFE_BATCH="$(RAW_BATCH="$RAW_BATCH" node -e '
+            const raw = process.env.RAW_BATCH || "";
+            if (/[\r\n\0]/.test(raw)) process.exit(1);
+            const safe = raw.trim().replace(/[^a-zA-Z0-9._-]/g, "-");
+            if (!safe || /^-+$/.test(safe)) process.exit(1);
+            process.stdout.write(safe);
+          ')"
+          printf 'sha=%s\n' "$ACTUAL" >> "$GITHUB_OUTPUT"
+          printf 'safe_batch=%s\n' "$SAFE_BATCH" >> "$GITHUB_OUTPUT"
+          echo "Verified exact commit SHA: $ACTUAL on $MATRIX_PLATFORM (batch $SAFE_BATCH)"
 
       - name: Run repository verification command
         id: verify
         shell: bash
         continue-on-error: true
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          META_SHA: ${{ steps.meta.outputs.sha }}
+          META_SAFE_BATCH: ${{ steps.meta.outputs.safe_batch }}
         run: |
           set +e
-          CMD="${{ inputs.test_command || 'npm ci && npm run typecheck && npm test && node scripts/factory-check.mjs --plugin-only' }}"
-          eval "$CMD"
+          npm ci && npm run typecheck && npm test && node scripts/factory-check.mjs --plugin-only
           EXIT_CODE=$?
-          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          printf 'exit_code=%s\n' "$EXIT_CODE" >> "$GITHUB_OUTPUT"
           mkdir -p .mq-verdict
-          STATUS="FAIL"
-          if [ "$EXIT_CODE" -eq 0 ]; then
-            STATUS="PASS"
-          fi
-          cat > ".mq-verdict/${{ matrix.platform }}.json" <<EOF
-          {
-            "batchId": "${{ steps.meta.outputs.batch_id }}",
-            "platform": "${{ matrix.platform }}",
-            "sha": "${{ steps.meta.outputs.sha }}",
-            "status": "$STATUS",
-            "exitCode": $EXIT_CODE
-          }
-          EOF
+          EXIT_CODE="$EXIT_CODE" node -e '
+            const fs = require("node:fs");
+            const exitCode = Number(process.env.EXIT_CODE);
+            const platform = process.env.MATRIX_PLATFORM;
+            const verdict = {
+              batchId: process.env.META_SAFE_BATCH,
+              platform,
+              sha: process.env.META_SHA,
+              status: exitCode === 0 ? "PASS" : "FAIL",
+              exitCode,
+            };
+            fs.writeFileSync(`.mq-verdict/${platform}.json`, `${JSON.stringify(verdict, null, 2)}\n`, "utf8");
+          '
           exit "$EXIT_CODE"
 
       - name: Upload OS verdict receipt
@@ -110,4 +125,6 @@ jobs:
       - name: Enforce verification result
         if: steps.verify.outputs.exit_code != '0'
         shell: bash
-        run: exit "${{ steps.verify.outputs.exit_code }}"
+        env:
+          VERIFY_EXIT_CODE: ${{ steps.verify.outputs.exit_code }}
+        run: exit "$VERIFY_EXIT_CODE"

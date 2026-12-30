@@ -1,8 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+export function sleepSync(ms) {
+  Atomics.wait(SLEEP_ARRAY, 0, 0, Math.max(1, ms));
+}
 
 export function isCliEntry(metaUrl, expectedBasename) {
   if (!process.argv[1]) return false;
@@ -18,6 +25,41 @@ export function isCliEntry(metaUrl, expectedBasename) {
   }
 }
 
+export function validateSlug(value, label = 'id') {
+  const s = String(value ?? '').trim();
+  if (!s || s === '.' || s === '..' || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(s)) {
+    throw new Error(
+      `Invalid ${label} "${value}". Use 1-64 letters, numbers, dots, underscores, or hyphens.`
+    );
+  }
+  return s;
+}
+
+export function assertWithinDir(parentDir, candidatePath, label = 'path') {
+  const absParent = path.resolve(parentDir);
+  const absCandidate = path.resolve(candidatePath);
+  const rel = path.relative(absParent, absCandidate);
+  if (
+    !rel ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    throw new Error(`Path traversal blocked for ${label}: "${candidatePath}" escapes "${absParent}".`);
+  }
+  return absCandidate;
+}
+
+export function expandTilde(inputPath) {
+  const raw = String(inputPath ?? '').trim();
+  if (raw === '~') return os.homedir();
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) {
+    return path.join(os.homedir(), raw.slice(2));
+  }
+  return raw;
+}
+
 export function parseCliArgs(argv) {
   const positionals = [];
   const flags = {};
@@ -27,7 +69,12 @@ export function parseCliArgs(argv) {
       const key = token.slice(2);
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith('--')) {
-        flags[key] = next;
+        if (key === 'runner-arg') {
+          if (!Array.isArray(flags[key])) flags[key] = [];
+          flags[key].push(next);
+        } else {
+          flags[key] = next;
+        }
         i += 1;
       } else {
         flags[key] = true;
@@ -55,7 +102,25 @@ export function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) {
+        break;
+      }
+      sleepSync(25 * (attempt + 1));
+    }
+  }
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch {
+    // Ignore cleanup error.
+  }
+  throw lastErr;
 }
 
 export function canonicalJson(value) {
@@ -74,6 +139,49 @@ export function sha256Hex(value) {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
+export function resolveSigningKeyPath() {
+  const envPath = process.env.PSTACK_FACTORY_SIGNING_KEY_FILE?.trim();
+  if (envPath) return path.resolve(expandTilde(envPath));
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'pstack-factory', 'signing.key');
+}
+
+export function getOrCreateSigningKey() {
+  const keyPath = resolveSigningKeyPath();
+  if (fs.existsSync(keyPath)) {
+    const key = fs.readFileSync(keyPath, 'utf8').trim();
+    if (/^[0-9a-f]{32,}$/i.test(key)) return key;
+    throw new Error(`Invalid signing key format at ${keyPath}.`);
+  }
+  fs.mkdirSync(path.dirname(keyPath), { recursive: true });
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    const fd = fs.openSync(keyPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, `${generated}\n`, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(keyPath, 0o600);
+      } catch {
+        // Ignore on filesystems that disallow chmod.
+      }
+    }
+    return generated;
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      return fs.readFileSync(keyPath, 'utf8').trim();
+    }
+    throw err;
+  }
+}
+
+export function hmacSha256Hex(value, keyHex = getOrCreateSigningKey()) {
+  const text = typeof value === 'string' ? value : canonicalJson(value);
+  return crypto.createHmac('sha256', Buffer.from(keyHex, 'hex')).update(text).digest('hex');
+}
+
 export function runGit(repoDir, args, options = {}) {
   const out = execFileSync('git', args, {
     cwd: repoDir,
@@ -82,6 +190,70 @@ export function runGit(repoDir, args, options = {}) {
     ...options,
   });
   return out.trim();
+}
+
+export function detectDefaultBranch(repoDir) {
+  const absRepo = path.resolve(expandTilde(repoDir));
+  const refExists = (branch) => {
+    try {
+      runGit(absRepo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  try {
+    const originHead = runGit(absRepo, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']);
+    const branch = originHead.replace(/^origin\//, '');
+    if (branch && refExists(branch)) return branch;
+  } catch {
+    // No origin/HEAD configured.
+  }
+  if (refExists('main')) return 'main';
+  if (refExists('master')) return 'master';
+  try {
+    const current = runGit(absRepo, ['symbolic-ref', '--short', 'HEAD']);
+    if (current) return current;
+  } catch {
+    // Detached HEAD.
+  }
+  return 'main';
+}
+
+export function computeRepoId(repoDir) {
+  const absRepo = path.resolve(expandTilde(repoDir));
+  let realRepo = absRepo;
+  try {
+    realRepo = fs.realpathSync(absRepo);
+  } catch {
+    realRepo = absRepo;
+  }
+  const normalizedPath = process.platform === 'win32' ? realRepo.toLowerCase() : realRepo;
+  let roots = [];
+  try {
+    const defaultBranch = detectDefaultBranch(realRepo);
+    const ref = (() => {
+      try {
+        runGit(realRepo, ['rev-parse', '--verify', '--quiet', defaultBranch]);
+        return defaultBranch;
+      } catch {
+        return 'HEAD';
+      }
+    })();
+    roots = runGit(realRepo, ['rev-list', '--max-parents=0', ref])
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .sort();
+  } catch {
+    roots = [];
+  }
+  return sha256Hex({ realRepo: normalizedPath, roots });
+}
+
+export function listCommitsInRange(repoDir, baseSha, headSha) {
+  const raw = runGit(repoDir, ['rev-list', '--reverse', `${baseSha}..${headSha}`]);
+  return raw ? raw.split(/\r?\n/).filter(Boolean) : [];
 }
 
 export function computePatchId(repoDir, commitSha) {
@@ -99,6 +271,127 @@ export function computePatchId(repoDir, commitSha) {
   return patchId || sha256Hex(patchText);
 }
 
+export function computeRangePatchId(repoDir, baseSha, headSha) {
+  const diffText = execFileSync('git', ['diff', '--binary', `${baseSha}..${headSha}`], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  const out = execFileSync('git', ['patch-id', '--stable'], {
+    cwd: repoDir,
+    input: diffText,
+    encoding: 'utf8',
+  }).trim();
+  const [patchId] = out.split(/\s+/);
+  return patchId || sha256Hex(diffText);
+}
+
+function isPidDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err.code === 'ESRCH';
+  }
+}
+
+function tryBreakStaleLock(lockPath, staleMs) {
+  try {
+    const stat = fs.statSync(lockPath);
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+    const ageMs = Date.now() - (parsed?.createdAt || stat.mtimeMs);
+    const ownerDead = parsed?.pid && parsed.pid !== process.pid && isPidDead(parsed.pid);
+    if (ownerDead || ageMs > staleMs) {
+      fs.unlinkSync(lockPath);
+      return true;
+    }
+  } catch {
+    // Lock already vanished or cannot be inspected.
+  }
+  return false;
+}
+
+function acquireLockSync(lockPath, { timeoutMs = 15000, staleMs = 60000 } = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now() });
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, payload, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (tryBreakStaleLock(lockPath, staleMs)) continue;
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for lock ${lockPath} after ${timeoutMs}ms.`);
+      }
+      sleepSync(20 + Math.floor(Math.random() * 25));
+    }
+  }
+}
+
+async function acquireLockAsync(lockPath, { timeoutMs = 15000, staleMs = 60000 } = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now() });
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, payload, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (tryBreakStaleLock(lockPath, staleMs)) continue;
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for lock ${lockPath} after ${timeoutMs}ms.`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25 + Math.floor(Math.random() * 25)));
+    }
+  }
+}
+
+function releaseLock(lockPath) {
+  try {
+    fs.unlinkSync(lockPath);
+  } catch {
+    // Ignore if already removed.
+  }
+}
+
+export function withFileLockSync(lockPath, fn, opts = {}) {
+  acquireLockSync(lockPath, opts);
+  try {
+    return fn();
+  } finally {
+    releaseLock(lockPath);
+  }
+}
+
+export async function withFileLock(lockPath, fn, opts = {}) {
+  await acquireLockAsync(lockPath, opts);
+  try {
+    return await fn();
+  } finally {
+    releaseLock(lockPath);
+  }
+}
+
 function sanitizeTsvCell(raw) {
   const cleaned = String(raw ?? '')
     .replace(/[\t\r\n]+/g, ' ')
@@ -110,7 +403,7 @@ function sanitizeTsvCell(raw) {
 }
 
 export function ensureFactoryDir(repoDir) {
-  const dir = path.join(path.resolve(repoDir), '.pstack-factory');
+  const dir = path.join(path.resolve(expandTilde(repoDir)), '.pstack-factory');
   fs.mkdirSync(dir, { recursive: true });
   const ignorePath = path.join(dir, '.gitignore');
   if (!fs.existsSync(ignorePath)) {
@@ -121,16 +414,19 @@ export function ensureFactoryDir(repoDir) {
 
 export function appendDecisionRow(logFile, { phase, decision, why, evidence, result }) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
-  if (!fs.existsSync(logFile)) {
-    fs.writeFileSync(logFile, 'ts\tphase\tdecision\twhy\tevidence\tresult\n', 'utf8');
-  }
-  const row = [
-    new Date().toISOString(),
-    sanitizeTsvCell(phase),
-    sanitizeTsvCell(decision),
-    sanitizeTsvCell(why),
-    sanitizeTsvCell(evidence),
-    sanitizeTsvCell(result),
-  ].join('\t');
-  fs.appendFileSync(logFile, `${row}\n`, 'utf8');
+  const lockPath = `${logFile}.lock`;
+  withFileLockSync(lockPath, () => {
+    if (!fs.existsSync(logFile)) {
+      fs.writeFileSync(logFile, 'ts\tphase\tdecision\twhy\tevidence\tresult\n', 'utf8');
+    }
+    const row = [
+      new Date().toISOString(),
+      sanitizeTsvCell(phase),
+      sanitizeTsvCell(decision),
+      sanitizeTsvCell(why),
+      sanitizeTsvCell(evidence),
+      sanitizeTsvCell(result),
+    ].join('\t');
+    fs.appendFileSync(logFile, `${row}\n`, 'utf8');
+  });
 }

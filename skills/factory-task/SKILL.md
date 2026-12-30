@@ -55,9 +55,9 @@ node ~/.gemini/config/plugins/pstack-factory/scripts/task-pipeline.mjs init \
 ```
 
 The script creates:
-- `.pstack-factory/tasks/<task-slug>/manifest.json` (sealed seat map)
-- Two separate git worktrees: `worktree-alpha` and `worktree-beta`
-- Two identical blind prompt files: `prompt-alpha.md` and `prompt-beta.md` (neither references the other builder, worktree, or pipeline)
+- `.pstack-factory/private/tasks/<task-slug>/manifest.json` (sealed coordinator seat map outside reviewer directories)
+- Two isolated local git clones under opaque randomized paths `.pstack-factory/tasks/<task-slug>/builders/ws-<hex>` checked out on identical branch `work` with `origin` removed
+- One neutral blind specification file `.pstack-factory/tasks/<task-slug>/brief.md` (neither builder sees the other builder, worktree, or pipeline)
 
 ## Step 3: Run Builder A and Builder B behind the wall
 
@@ -69,11 +69,11 @@ Each builder must:
 3. Run `deslop` and `no-comments` hygiene and commit its finished work on its worktree branch.
 4. Return its commit SHA, test outputs, and a short design rationale (alternatives considered and rejected, per `arena` Phase B).
 
-Wait until both builders complete (or record a dropout if one fails; a single surviving builder still requires both independent reviewers).
+Wait until both builders complete (both builders must submit changes by default; pass `--allow-single-builder` to `packet` only when recording an explicit single-builder dropout waiver).
 
 ## Step 4: Build blinded review packets
 
-Run `task-pipeline.mjs packet` to strip builder identities, randomize presentation order (`submission-1`, `submission-2`), and emit diff bundles + metadata for the reviewers:
+Run `task-pipeline.mjs packet` to fetch both builder commits, strip builder identities, randomize presentation order (`submission-1`, `submission-2`), and emit detached isolated review checkouts + diff bundles under `review/`:
 
 ```bash
 node ~/.gemini/config/plugins/pstack-factory/scripts/task-pipeline.mjs packet \
@@ -81,7 +81,7 @@ node ~/.gemini/config/plugins/pstack-factory/scripts/task-pipeline.mjs packet \
   --task-id "<task-slug>"
 ```
 
-This writes `.pstack-factory/tasks/<task-slug>/review-packet.json` (blinded) and keeps author mapping sealed in `blind-map.json`. Never show `blind-map.json` or `manifest.json` to either reviewer.
+This writes `.pstack-factory/tasks/<task-slug>/review/review-packet.json` (blinded) alongside detached `review/submission-1` and `review/submission-2`, while keeping author mapping sealed in `.pstack-factory/private/tasks/<task-slug>/blind-map.json`. Never show `private/tasks/<task-slug>/` to either reviewer.
 
 ## Step 5: Run Reviewer 1 and Reviewer 2 on both submissions
 

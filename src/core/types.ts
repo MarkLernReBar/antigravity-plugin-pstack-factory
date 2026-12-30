@@ -78,6 +78,41 @@ export interface TaskSnapshot {
   admissionPath: string | null;
 }
 
+export interface TaskSubmissionDetail {
+  label: string;
+  commitSha: string;
+  commitCount: number;
+  diffStat: string;
+  diffPreview: string;
+  diffTruncated: boolean;
+}
+
+export interface ReviewerVerdictDetail {
+  seat: "reviewer1" | "reviewer2";
+  model: string;
+  preferred: string | null;
+  submissions: Record<
+    string,
+    {
+      status: string;
+      score: number;
+      commandsRun: string[];
+      blockingFindings: string[];
+      notes: string;
+    }
+  >;
+}
+
+export interface TaskDetailPayload {
+  taskId: string;
+  brief: string;
+  submissions: TaskSubmissionDetail[];
+  verdicts: {
+    reviewer1: ReviewerVerdictDetail | null;
+    reviewer2: ReviewerVerdictDetail | null;
+  };
+}
+
 export interface OsVerdict {
   status: string;
   sha: string;
@@ -89,6 +124,7 @@ export interface PendingQueueItem {
   taskId: string;
   engine: EngineKind;
   commitSha: string;
+  commitShas?: string[];
   patchId: string;
   enqueuedAt: string;
 }
@@ -159,6 +195,7 @@ export interface ActiveRepoSnapshot {
   branch: string;
   mainSha: string;
   hasPrePushHook: boolean;
+  hasCustomPrePushHook: boolean;
   hasMatrixWorkflow: boolean;
   principlesFile: string | null;
   goalsFile: string | null;
@@ -185,6 +222,7 @@ export interface FactoryOpenPayload {
   view: "factory";
   initialTab: FactoryTab;
   pluginRoot: string;
+  demoSandboxExists: boolean;
   pstackHealth: PstackHealth;
   repos: RepoEntry[];
   activeRepo: ActiveRepoSnapshot | null;

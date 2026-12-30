@@ -55,7 +55,7 @@ node ~/.gemini/config/plugins/pstack-factory/scripts/skill-ab.mjs prepare \
   --tasks-file "<path/to/tasks.json>"
 ```
 
-`prepare` fails fast if any prompt or fixture leaks a forbidden word. It creates opaque arm directories (`workspace-<hex>`) and seals the A/B key in `sealed-key.json` outside the workspaces.
+`prepare` fails fast if any prompt or fixture leaks a forbidden word (including inflected forms). It creates opaque arm directories (`runs/ws-<hex>`), writes `private/sealed-key.json` outside the judge directory, and writes `judge/judge-packet.json`.
 
 ## Step 2: Execute Arm A and Arm B blind
 
@@ -66,6 +66,12 @@ For each task in the prepared plan:
 2. Run one fresh subagent on Arm B's sanitized workspace using that exact same model and effort.
 3. Run any objective checks (unit tests, build, metrics from `docs/project-goals.md`) on both outputs and record guardrail status (`PASS` or `REGRESSED`).
 4. Verify chain-following from actual Antigravity transcripts under `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` (confirming which files each arm actually read, per `eval.md` step 6 and `agy-tools.md`), never from self-report.
+5. Copy only the finished `output/` directories into the isolated judge folder before spawning the judge:
+
+```bash
+node ~/.gemini/config/plugins/pstack-factory/scripts/skill-ab.mjs collect-outputs \
+  --work-dir ".pstack-factory/skill-ab/<run-id>"
+```
 
 ## Step 3: Blind single-pass judging
 
@@ -73,8 +79,8 @@ Spawn one independent judge on a different model family from the executors (per 
 
 Give the judge ONLY:
 - The judging rubric (3 to 6 concrete gradeable criteria)
-- For each task, the randomized pair (`Output X` and `Output Y` from `judge-packet.json`) and objective check results
-- Never give the judge `sealed-key.json`, model names, or which output used the edited skill
+- For each task, the randomized pair (`Output X` and `Output Y` from `judge/judge-packet.json` under `judge/outputs/`, isolated from `.agents/skills/` and `private/sealed-key.json`) and objective check results
+- Never give the judge `private/sealed-key.json`, model names, or which output used the edited skill
 
 The judge writes `.pstack-factory/skill-ab/<run-id>/judge-verdicts.json`:
 

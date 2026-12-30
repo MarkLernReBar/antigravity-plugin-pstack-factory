@@ -1,17 +1,25 @@
 #!/usr/bin/env node
 /**
- * GitHub Actions 3-OS merge-queue runner bridge for merge-queue.mjs --runner-cmd.
+ * GitHub Actions 3-OS merge-queue runner bridge for merge-queue.mjs.
  *
- * Pushes the exact integration SHA to a temporary mq/batch-<id> ref (unless already on origin),
- * triggers merge-queue-matrix.yml on Linux, macOS, and Windows, waits for completion,
- * downloads all 3 .mq-verdict/<platform>.json artifacts, deletes the temporary ref,
- * and prints the { linux, macos, windows } JSON verdict object to stdout.
+ * Pushes the exact integration SHA to a temporary mq/batch-<id> ref (unless --no-push),
+ * dispatches merge-queue-matrix.yml on Linux, macOS, and Windows, locates the exact run
+ * by excluding prior run IDs and matching run-name "mq:<batch>:<sha>", downloads all 3
+ * .mq-verdict/<platform>.json artifacts, validates platform/batchId/sha/exitCode, deletes
+ * the temporary ref, and prints the { linux, macos, windows } JSON verdict object to stdout.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isCliEntry, parseCliArgs, requireFlag, runGit } from './common.mjs';
+import {
+  detectDefaultBranch,
+  expandTilde,
+  isCliEntry,
+  parseCliArgs,
+  requireFlag,
+  runGit,
+} from './common.mjs';
 
 const PLATFORMS = ['linux', 'macos', 'windows'];
 
@@ -27,9 +35,19 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function sanitizeBatchId(batchId) {
+  const safe = String(batchId ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '-');
+  if (!safe || /^-+$/.test(safe)) {
+    throw new Error(`Invalid batchId "${batchId}": must contain at least one alphanumeric character.`);
+  }
+  return safe;
+}
+
 export function parseVerdictArtifacts({ artifactsDir, safeBatch, expectedSha, runId = '' }) {
+  const batchLabel = sanitizeBatchId(safeBatch);
   const result = {};
-  const batchLabel = safeBatch || 'unknown';
   const runSuffix = runId ? ` on run ${runId}` : '';
 
   for (const platform of PLATFORMS) {
@@ -79,8 +97,43 @@ export function parseVerdictArtifacts({ artifactsDir, safeBatch, expectedSha, ru
       continue;
     }
 
-    const status = parsed.status ?? 'FAIL';
-    const exitCode = Number(parsed.exitCode ?? (status === 'PASS' ? 0 : 1));
+    if (parsed.platform !== platform) {
+      result[platform] = {
+        status: 'FAIL',
+        sha: expectedSha,
+        exitCode: 1,
+        log: `Platform mismatch in artifact ${artifactName}${runSuffix}: expected ${platform}, got ${parsed.platform || 'missing'}`,
+      };
+      continue;
+    }
+
+    if (parsed.batchId !== batchLabel) {
+      result[platform] = {
+        status: 'FAIL',
+        sha: expectedSha,
+        exitCode: 1,
+        log: `Batch ID mismatch in artifact ${artifactName}${runSuffix}: expected ${batchLabel}, got ${parsed.batchId || 'missing'}`,
+      };
+      continue;
+    }
+
+    const rawStatus = parsed.status ?? 'FAIL';
+    const hasExitCode = parsed.exitCode !== undefined && parsed.exitCode !== null;
+    const parsedExitCode = hasExitCode ? Number(parsed.exitCode) : rawStatus === 'PASS' ? 0 : 1;
+    const exitCodeValid = Number.isInteger(parsedExitCode);
+
+    if (rawStatus === 'PASS' && (!exitCodeValid || parsedExitCode !== 0)) {
+      result[platform] = {
+        status: 'FAIL',
+        sha: parsed.sha,
+        exitCode: exitCodeValid && parsedExitCode !== 0 ? parsedExitCode : 1,
+        log: `Contradictory verdict in ${artifactName}${runSuffix}: status PASS with exitCode=${parsed.exitCode}`,
+      };
+      continue;
+    }
+
+    const status = rawStatus === 'PASS' ? 'PASS' : 'FAIL';
+    const exitCode = exitCodeValid ? parsedExitCode : 1;
     result[platform] = {
       status,
       sha: parsed.sha,
@@ -100,14 +153,18 @@ export async function runGithubMatrix({
   batchId,
   workflow = 'merge-queue-matrix.yml',
   remote = 'origin',
-  baseRef = 'main',
-  testCommand = '',
+  baseRef = null,
   pushTempRef = true,
   timeoutSeconds = 600,
 }) {
-  const absRepo = path.resolve(repoDir);
-  const safeBatch = String(batchId).replace(/[^a-zA-Z0-9._-]/g, '-');
+  const absRepo = path.resolve(expandTilde(repoDir));
+  const safeBatch = sanitizeBatchId(batchId);
+  if (!/^[0-9a-f]{7,40}$/i.test(String(sha))) {
+    throw new Error(`Invalid commit SHA "${sha}".`);
+  }
+  const resolvedBaseRef = baseRef || detectDefaultBranch(absRepo);
   const tempBranch = `mq/batch-${safeBatch}`;
+  const expectedTitle = `mq:${safeBatch}:${sha}`;
   let pushedTemp = false;
 
   try {
@@ -116,24 +173,37 @@ export async function runGithubMatrix({
       pushedTemp = true;
     }
 
-    const dispatchTime = Date.now() - 5000;
-    const dispatchArgs = [
+    // Snapshot pre-existing workflow_dispatch run IDs so we never collide with older runs
+    const priorRunsRaw = runGh(absRepo, [
+      'run',
+      'list',
+      '--workflow',
+      workflow,
+      '--event',
+      'workflow_dispatch',
+      '--limit',
+      '20',
+      '--json',
+      'databaseId',
+    ]);
+    const priorRunIds = new Set(
+      (JSON.parse(priorRunsRaw || '[]') || []).map((r) => String(r.databaseId))
+    );
+
+    const dispatchTime = Date.now() - 2000;
+    runGh(absRepo, [
       'workflow',
       'run',
       workflow,
       '--ref',
-      baseRef,
+      resolvedBaseRef,
       '-f',
       `commit_sha=${sha}`,
       '-f',
       `batch_id=${safeBatch}`,
-    ];
-    if (testCommand) {
-      dispatchArgs.push('-f', `test_command=${testCommand}`);
-    }
-    runGh(absRepo, dispatchArgs);
+    ]);
 
-    // Locate the newly dispatched run
+    // Locate the exact newly dispatched run
     let runId = null;
     const findDeadline = Date.now() + 90_000;
     while (!runId && Date.now() < findDeadline) {
@@ -147,19 +217,28 @@ export async function runGithubMatrix({
           '--event',
           'workflow_dispatch',
           '--limit',
-          '10',
+          '20',
           '--json',
-          'databaseId,createdAt,status,conclusion',
-        ])
+          'databaseId,displayTitle,createdAt,status,conclusion',
+        ]) || '[]'
       );
-      const match = runs.find((r) => new Date(r.createdAt).getTime() >= dispatchTime);
+      const newRuns = runs.filter((r) => !priorRunIds.has(String(r.databaseId)));
+      const exactMatch = newRuns.find((r) => r.displayTitle === expectedTitle);
+      const fallbackMatch = newRuns.find(
+        (r) =>
+          !String(r.displayTitle || '').startsWith('mq:') &&
+          new Date(r.createdAt).getTime() >= dispatchTime
+      );
+      const match = exactMatch || fallbackMatch;
       if (match) {
         runId = String(match.databaseId);
       }
     }
 
     if (!runId) {
-      throw new Error(`Timed out locating dispatched workflow run for ${workflow} (batch=${safeBatch}).`);
+      throw new Error(
+        `Timed out locating dispatched workflow run for ${workflow} (batch=${safeBatch}, sha=${sha.slice(0, 10)}).`
+      );
     }
 
     // Poll until completed
@@ -226,7 +305,7 @@ async function main() {
   const { flags } = parseCliArgs(process.argv.slice(2));
   if (flags.help) {
     console.log(
-      'Usage: gh-matrix-runner.mjs --sha <commit> --batch-id <id> [--repo <dir>] [--worktree <dir>] [--workflow merge-queue-matrix.yml] [--no-push]'
+      'Usage: gh-matrix-runner.mjs --sha <commit> --batch-id <id> [--repo <dir>] [--worktree <dir>] [--base-ref <branch>] [--remote origin] [--workflow merge-queue-matrix.yml] [--timeout 600] [--no-push]'
     );
     process.exit(0);
   }
@@ -243,7 +322,9 @@ async function main() {
     sha,
     batchId,
     workflow: flags.workflow ? String(flags.workflow) : 'merge-queue-matrix.yml',
-    testCommand: flags['test-command'] ? String(flags['test-command']) : '',
+    remote: flags.remote ? String(flags.remote) : 'origin',
+    baseRef: flags['base-ref'] ? String(flags['base-ref']) : null,
+    timeoutSeconds: flags.timeout ? Number(flags.timeout) : 600,
     pushTempRef: !flags['no-push'],
   });
   console.log(JSON.stringify(result));

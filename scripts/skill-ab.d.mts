@@ -20,6 +20,10 @@ export function prepareAbSuite(opts: {
   executionPlanPath: string;
   judgePacketPath: string;
 };
+export function collectJudgeOutputs(opts: { workDir: string }): {
+  workDir: string;
+  copied: Array<{ taskId: string; slot: string; destDir: string }>;
+};
 export function adjudicateAb(opts: {
   workDir: string;
   verdicts: {
@@ -27,7 +31,7 @@ export function adjudicateAb(opts: {
     verdicts: Array<{
       taskId: string;
       winner: "X" | "Y" | "TIE";
-      guardrails?: { X?: string; Y?: string };
+      guardrails: { X: "PASS" | "REGRESSED"; Y: "PASS" | "REGRESSED" };
       rationale?: string;
     }>;
   };

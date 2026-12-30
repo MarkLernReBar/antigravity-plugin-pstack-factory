@@ -11,6 +11,7 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
+import { assertWithinDir, expandTilde, validateSlug } from "../scripts/common.mjs";
 import { enqueueCommit, initQueue } from "../scripts/merge-queue.mjs";
 import { lintSkillEdit, scanForBlindingLeaks } from "../scripts/skill-ab.mjs";
 import { initTask, validateSeatAssignment } from "../scripts/task-pipeline.mjs";
@@ -41,10 +42,10 @@ function parseDataDir(argv: string[]): string {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if ((arg === "--data-dir" || arg === "--data_dir") && argv[i + 1]) {
-      return resolve(argv[i + 1]!);
+      return resolve(expandTilde(argv[i + 1]!));
     }
-    if (arg.startsWith("--data-dir=")) return resolve(arg.slice("--data-dir=".length));
-    if (arg.startsWith("--data_dir=")) return resolve(arg.slice("--data_dir=".length));
+    if (arg.startsWith("--data-dir=")) return resolve(expandTilde(arg.slice("--data-dir=".length)));
+    if (arg.startsWith("--data_dir=")) return resolve(expandTilde(arg.slice("--data_dir=".length)));
   }
   return join(homedir(), ".gemini", "antigravity", "plugin_data", "pstack-factory");
 }
@@ -74,7 +75,7 @@ function buildPayload(
   store: FactoryStore,
   opts: { repo?: string; tab?: FactoryTab } = {},
 ): FactoryOpenPayload {
-  const targetRepo = opts.repo ? resolve(opts.repo) : store.getActiveRepoPath();
+  const targetRepo = opts.repo ? resolve(expandTilde(opts.repo)) : store.getActiveRepoPath();
   if (opts.repo && existsSync(targetRepo!)) {
     store.setActiveRepo(targetRepo!);
   }
@@ -84,6 +85,7 @@ function buildPayload(
     view: "factory",
     initialTab: opts.tab ?? "pipeline",
     pluginRoot: store.pluginRoot,
+    demoSandboxExists: store.hasExistingDemoSandbox(),
     pstackHealth: store.getPstackHealth(),
     repos: store.listRepos(),
     activeRepo,
@@ -110,7 +112,7 @@ export async function createServer(dataDir: string): Promise<{
   const store = new FactoryStore({ dataDir });
   const server = new McpServer({
     name: "pstack-factory",
-    version: "0.2.0",
+    version: "0.3.0",
   });
 
   registerAppResource(
@@ -144,7 +146,7 @@ export async function createServer(dataDir: string): Promise<{
       description:
         "Open the interactive pstack Factory dashboard showing the 3 parallel engines (Coordinator, Feature, Performance), blind 2x2 4-model task gate, cross-OS bisecting merge queue, and blind A/B skill evolution loop.",
       inputSchema: {
-        repo: z.string().optional().describe("Absolute path to a git repository to inspect"),
+        repo: z.string().optional().describe("Path to a git repository to inspect (supports ~/...)"),
         tab: z
           .enum(["pipeline", "tasks", "queue", "skills", "trail"])
           .optional()
@@ -178,7 +180,7 @@ export async function createServer(dataDir: string): Promise<{
       description:
         "Inspect live pstack Factory state for a repository: tasks, 4-model seat validity, merge queue batches, evicted commits, principles/goals counts, and skill A/B verdicts.",
       inputSchema: {
-        repo: z.string().optional().describe("Absolute path to repository (defaults to active)"),
+        repo: z.string().optional().describe("Path to repository (defaults to active)"),
       },
       annotations: READ_ONLY,
     },
@@ -197,12 +199,12 @@ export async function createServer(dataDir: string): Promise<{
     {
       title: "Initialize Blind 2x2 Task",
       description:
-        "Create isolated worktrees behind a wall for Builder A and Builder B and validate four distinct models with zero self-review.",
+        "Create isolated builder clones behind a wall for Builder A and Builder B and validate four distinct models with zero self-review.",
       inputSchema: {
-        repo: z.string().describe("Absolute path to git repository"),
-        taskId: z.string().describe("Task slug (letters, numbers, hyphens)"),
+        repo: z.string().describe("Path to git repository"),
+        taskId: z.string().describe("Task slug (letters, numbers, dots, underscores, hyphens)"),
         engine: z.enum(["coordinator", "feature", "performance"]),
-        baseRef: z.string().optional().describe("Base git ref (default main)"),
+        baseRef: z.string().optional().describe("Base git ref (defaults to repository default branch)"),
         builderA: z.string().describe("Model ID for Builder A"),
         builderB: z.string().describe("Model ID for Builder B"),
         reviewer1: z.string().describe("Model ID for Reviewer 1"),
@@ -212,11 +214,12 @@ export async function createServer(dataDir: string): Promise<{
       annotations: WRITE_LOCAL,
     },
     async (args) => {
+      const absRepo = resolve(expandTilde(args.repo));
       const manifest = initTask({
-        repoDir: args.repo,
+        repoDir: absRepo,
         taskId: args.taskId,
         engine: args.engine,
-        baseRef: args.baseRef ?? "main",
+        baseRef: args.baseRef ?? null,
         briefText: args.briefText,
         seats: {
           builderA: args.builderA,
@@ -225,12 +228,12 @@ export async function createServer(dataDir: string): Promise<{
           reviewer2: args.reviewer2,
         },
       });
-      store.addRepo(args.repo);
+      store.addRepo(absRepo);
       return {
         content: [
           {
             type: "text" as const,
-            text: `Initialized blind 2x2 task "${manifest.taskId}" (${manifest.engine}) at base ${manifest.baseSha.slice(0, 10)}. Worktrees: ${manifest.wall.alphaWorktree} and ${manifest.wall.betaWorktree}.`,
+            text: `Initialized blind 2x2 task "${manifest.taskId}" (${manifest.engine}) at base ${manifest.baseSha.slice(0, 10)} (${manifest.baseRef}). Isolated builder dirs: ${manifest.wall.alphaWorktree} and ${manifest.wall.betaWorktree}.`,
           },
         ],
         structuredContent: manifest as unknown as Record<string, unknown>,
@@ -244,21 +247,22 @@ export async function createServer(dataDir: string): Promise<{
     {
       title: "Enqueue Admitted Task",
       description:
-        "Verify a dual-reviewer admission ticket and append its commit to the cross-OS merge queue.",
+        "Verify an authenticated dual-reviewer admission ticket and append its commit range to the cross-OS merge queue.",
       inputSchema: {
-        repo: z.string().describe("Absolute path to git repository"),
+        repo: z.string().describe("Path to git repository"),
         admissionPath: z.string().describe("Path to admission.json produced by task-pipeline.mjs"),
       },
       annotations: WRITE_LOCAL,
     },
     async (args) => {
-      const item = enqueueCommit({ repoDir: args.repo, admissionPath: args.admissionPath });
-      store.addRepo(args.repo);
+      const absRepo = resolve(expandTilde(args.repo));
+      const item = enqueueCommit({ repoDir: absRepo, admissionPath: args.admissionPath });
+      store.addRepo(absRepo);
       return {
         content: [
           {
             type: "text" as const,
-            text: `Queued verified task from ${args.admissionPath} into merge queue for ${args.repo}.`,
+            text: `Queued verified task from ${args.admissionPath} into merge queue for ${absRepo}.`,
           },
         ],
         structuredContent: { item } as Record<string, unknown>,
@@ -332,16 +336,16 @@ export async function createServer(dataDir: string): Promise<{
     "app_add_repo",
     {
       title: "App: Add Repository",
-      description: "Register and select a local repository in pstack Factory.",
+      description: "Register and select a local git repository in pstack Factory.",
       inputSchema: { repo: z.string() },
       annotations: WRITE_LOCAL,
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      store.addRepo(args.repo);
-      const payload = buildPayload(store, { repo: args.repo });
+      const entry = store.addRepo(args.repo);
+      const payload = buildPayload(store, { repo: entry.path });
       return {
-        content: [{ type: "text" as const, text: `Added ${args.repo}` }],
+        content: [{ type: "text" as const, text: `Added ${entry.path}` }],
         structuredContent: payload as unknown as Record<string, unknown>,
       };
     },
@@ -369,6 +373,67 @@ export async function createServer(dataDir: string): Promise<{
 
   registerAppTool(
     server,
+    "app_init_task",
+    {
+      title: "App: Initialize Blind 2x2 Task",
+      description: "Scaffold isolated builder clones and manifest directly from the Tasks 2x2 UI.",
+      inputSchema: {
+        repo: z.string(),
+        taskId: z.string(),
+        engine: z.enum(["coordinator", "feature", "performance"]),
+        builderA: z.string(),
+        builderB: z.string(),
+        reviewer1: z.string(),
+        reviewer2: z.string(),
+        briefText: z.string(),
+      },
+      annotations: WRITE_LOCAL,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const absRepo = resolve(expandTilde(args.repo));
+      const manifest = initTask({
+        repoDir: absRepo,
+        taskId: args.taskId,
+        engine: args.engine,
+        baseRef: null,
+        briefText: args.briefText || `Deliver ${args.taskId} per docs/design-principles.md and docs/project-goals.md.`,
+        seats: {
+          builderA: args.builderA,
+          builderB: args.builderB,
+          reviewer1: args.reviewer1,
+          reviewer2: args.reviewer2,
+        },
+      });
+      const payload = buildPayload(store, { repo: absRepo, tab: "tasks" });
+      return {
+        content: [{ type: "text" as const, text: `Initialized ${manifest.taskId}` }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "app_get_task_detail",
+    {
+      title: "App: Inspect Task Details",
+      description: "Read task specification, diff preview, and reviewer verdicts/findings for the UI.",
+      inputSchema: { repo: z.string(), taskId: z.string() },
+      annotations: READ_ONLY,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const detail = store.getTaskDetail(args.repo, args.taskId);
+      return {
+        content: [{ type: "text" as const, text: `Loaded detail for ${detail.taskId}` }],
+        structuredContent: detail as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
     "app_init_queue",
     {
       title: "App: Init Queue",
@@ -378,8 +443,12 @@ export async function createServer(dataDir: string): Promise<{
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      initQueue({ repoDir: args.repo });
-      const payload = buildPayload(store, { repo: args.repo, tab: "queue" });
+      const absRepo = resolve(expandTilde(args.repo));
+      if (!existsSync(join(absRepo, ".git"))) {
+        throw new Error(`Not a git repository: ${absRepo}`);
+      }
+      initQueue({ repoDir: absRepo });
+      const payload = buildPayload(store, { repo: absRepo, tab: "queue" });
       return {
         content: [{ type: "text" as const, text: "Initialized queue" }],
         structuredContent: payload as unknown as Record<string, unknown>,
@@ -397,6 +466,7 @@ export async function createServer(dataDir: string): Promise<{
         repo: z.string(),
         prePushHook: z.boolean().optional(),
         matrixWorkflow: z.boolean().optional(),
+        force: z.boolean().optional(),
       },
       annotations: WRITE_LOCAL,
       _meta: APP_ONLY_META,
@@ -405,11 +475,39 @@ export async function createServer(dataDir: string): Promise<{
       const result = store.installTemplates(args.repo, {
         prePushHook: args.prePushHook,
         matrixWorkflow: args.matrixWorkflow,
+        force: args.force,
       });
       const payload = buildPayload(store, { repo: args.repo, tab: "queue" });
       return {
         content: [{ type: "text" as const, text: `Installed ${result.installed.join(", ")}` }],
         structuredContent: { ...payload, installed: result.installed } as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "app_bootstrap_docs",
+    {
+      title: "App: Bootstrap Judgment Docs",
+      description: "Create missing docs/design-principles.md or docs/project-goals.md templates.",
+      inputSchema: {
+        repo: z.string(),
+        principles: z.boolean().optional(),
+        goals: z.boolean().optional(),
+      },
+      annotations: WRITE_LOCAL,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const result = store.bootstrapJudgmentDocs(args.repo, {
+        principles: args.principles,
+        goals: args.goals,
+      });
+      const payload = buildPayload(store, { repo: args.repo, tab: "skills" });
+      return {
+        content: [{ type: "text" as const, text: `Created ${result.created.join(", ") || "none"}` }],
+        structuredContent: { ...payload, created: result.created } as Record<string, unknown>,
       };
     },
   );
@@ -425,17 +523,18 @@ export async function createServer(dataDir: string): Promise<{
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const admissionPath = join(
-        resolve(args.repo),
-        ".pstack-factory",
-        "tasks",
-        args.taskId,
-        "admission.json",
+      const absRepo = resolve(expandTilde(args.repo));
+      const safeTaskId = validateSlug(args.taskId, "task-id");
+      const tasksRoot = join(absRepo, ".pstack-factory", "tasks");
+      const admissionPath = assertWithinDir(
+        tasksRoot,
+        join(tasksRoot, safeTaskId, "admission.json"),
+        "admissionPath",
       );
-      enqueueCommit({ repoDir: args.repo, admissionPath });
-      const payload = buildPayload(store, { repo: args.repo, tab: "queue" });
+      enqueueCommit({ repoDir: absRepo, admissionPath });
+      const payload = buildPayload(store, { repo: absRepo, tab: "queue" });
       return {
-        content: [{ type: "text" as const, text: `Enqueued ${args.taskId}` }],
+        content: [{ type: "text" as const, text: `Enqueued ${safeTaskId}` }],
         structuredContent: payload as unknown as Record<string, unknown>,
       };
     },

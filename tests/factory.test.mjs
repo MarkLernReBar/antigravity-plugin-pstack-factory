@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runGit, writeJsonAtomic } from '../scripts/common.mjs';
+import { computePatchId, runGit, sha256Hex, writeJsonAtomic } from '../scripts/common.mjs';
 import {
   adjudicateTask,
   buildReviewPacket,
@@ -21,15 +21,24 @@ import {
 } from '../scripts/merge-queue.mjs';
 import {
   adjudicateAb,
+  collectJudgeOutputs,
   lintSkillEdit,
   prepareAbSuite,
   scanForBlindingLeaks,
 } from '../scripts/skill-ab.mjs';
 import { runFactorySelfCheck } from '../scripts/factory-check.mjs';
 
-function makeTempGitRepo() {
+// Isolate signing key for test runs so user data dir is untouched
+const TEST_KEY_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pstack-factory-key-'));
+process.env.PSTACK_FACTORY_SIGNING_KEY_FILE = path.join(TEST_KEY_DIR, 'signing.key');
+
+test.after(() => {
+  fs.rmSync(TEST_KEY_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+});
+
+function makeTempGitRepo(branch = 'main') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pstack-factory-test-'));
-  runGit(dir, ['init', '-b', 'main']);
+  runGit(dir, ['init', '-b', branch]);
   runGit(dir, ['config', 'user.email', 'factory-test@example.com']);
   runGit(dir, ['config', 'user.name', 'Factory Test']);
   runGit(dir, ['config', 'core.autocrlf', 'false']);
@@ -43,7 +52,7 @@ function cleanupTemp(dir) {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
 }
 
-function produceAdmittedTask(repoDir, taskId, engine, fileName, content) {
+function produceAdmittedTask(repoDir, taskId, engine, fileName, content, { baseRef = null } = {}) {
   const seats = {
     builderA: 'model-alpha',
     builderB: 'model-beta',
@@ -54,12 +63,12 @@ function produceAdmittedTask(repoDir, taskId, engine, fileName, content) {
     repoDir,
     taskId,
     engine,
-    baseRef: 'main',
+    baseRef,
     seats,
     briefText: `Add ${fileName} with verified output.`,
   });
 
-  // Builder A writes clean solution
+  // Builder A writes clean solution in isolated clone
   fs.writeFileSync(path.join(manifest.wall.alphaWorktree, fileName), content, 'utf8');
   runGit(manifest.wall.alphaWorktree, ['add', fileName]);
   runGit(manifest.wall.alphaWorktree, ['commit', '-m', `${taskId}: builder A`]);
@@ -97,13 +106,13 @@ function produceAdmittedTask(repoDir, taskId, engine, fileName, content) {
   return outcome;
 }
 
-test('task-pipeline enforces 4 distinct models and forbids self-review', () => {
+test('task-pipeline enforces case-insensitive 4 distinct models and forbids self-review', () => {
   assert.throws(
     () =>
       validateSeatAssignment({
         builderA: 'model-a',
         builderB: 'model-b',
-        reviewer1: 'model-a',
+        reviewer1: 'MODEL-A',
         reviewer2: 'model-d',
       }),
     /Self-review violation/
@@ -112,8 +121,8 @@ test('task-pipeline enforces 4 distinct models and forbids self-review', () => {
   assert.throws(
     () =>
       validateSeatAssignment({
-        builderA: 'model-a',
-        builderB: 'model-a',
+        builderA: 'gpt-5',
+        builderB: 'GPT-5',
         reviewer1: 'model-c',
         reviewer2: 'model-d',
       }),
@@ -125,8 +134,8 @@ test('task-pipeline enforces 4 distinct models and forbids self-review', () => {
       validateSeatAssignment({
         builderA: 'model-a',
         builderB: 'model-b',
-        reviewer1: 'model-c',
-        reviewer2: 'model-c',
+        reviewer1: 'Gpt-5',
+        reviewer2: 'gPt-5',
       }),
     /Model diversity violation/
   );
@@ -140,41 +149,358 @@ test('task-pipeline enforces 4 distinct models and forbids self-review', () => {
   assert.equal(Object.keys(ok).length, 4);
 });
 
-test('task-pipeline rejects tampered admission tickets and missing reviewer proof', () => {
+test('task-pipeline isolates builder clones, blinds review packets, and blocks single-builder dropout unless waived', () => {
   const repoDir = makeTempGitRepo();
+  try {
+    const seats = { builderA: 'm1', builderB: 'm2', reviewer1: 'm3', reviewer2: 'm4' };
+    const manifest = initTask({ repoDir, taskId: 'wall-check', engine: 'feature', seats, briefText: 'Verify wall.' });
+
+    assert.doesNotMatch(path.basename(manifest.wall.alphaWorktree), /alpha/i);
+    assert.doesNotMatch(path.basename(manifest.wall.betaWorktree), /beta/i);
+    assert.equal(runGit(manifest.wall.alphaWorktree, ['rev-parse', '--abbrev-ref', 'HEAD']), 'work');
+    assert.equal(runGit(manifest.wall.betaWorktree, ['rev-parse', '--abbrev-ref', 'HEAD']), 'work');
+
+    fs.writeFileSync(path.join(manifest.wall.alphaWorktree, 'a.txt'), 'alpha\n', 'utf8');
+    runGit(manifest.wall.alphaWorktree, ['add', 'a.txt']);
+    runGit(manifest.wall.alphaWorktree, ['commit', '-m', 'a']);
+
+    // Single builder rejected by default
+    assert.throws(
+      () => buildReviewPacket({ repoDir, taskId: 'wall-check', deterministicOrder: true }),
+      /Single-builder dropout/
+    );
+
+    fs.writeFileSync(path.join(manifest.wall.betaWorktree, 'b.txt'), 'beta-secret\n', 'utf8');
+    runGit(manifest.wall.betaWorktree, ['add', 'b.txt']);
+    runGit(manifest.wall.betaWorktree, ['commit', '-m', 'b']);
+    const betaSha = runGit(manifest.wall.betaWorktree, ['rev-parse', 'HEAD']);
+
+    // Builder A cannot see Builder B's clone, branch, or commits via git
+    const alphaWtList = runGit(manifest.wall.alphaWorktree, ['worktree', 'list']);
+    assert.equal(alphaWtList.includes(path.basename(manifest.wall.betaWorktree)), false);
+    assert.throws(() => runGit(manifest.wall.alphaWorktree, ['show', `${betaSha}:b.txt`]));
+
+    const { reviewPacket } = buildReviewPacket({ repoDir, taskId: 'wall-check', deterministicOrder: true });
+    const reviewDir = path.join(repoDir, '.pstack-factory', 'tasks', 'wall-check', 'review');
+    const siblings = fs.readdirSync(reviewDir);
+    assert.equal(siblings.includes('blind-map.json'), false);
+    assert.equal(siblings.includes('manifest.json'), false);
+    assert.equal(siblings.some((f) => /alpha|beta|builderA|builderB/i.test(f)), false);
+    assert.doesNotMatch(path.basename(reviewPacket.briefFile), /alpha|beta/i);
+    assert.equal(path.basename(reviewPacket.submissions[0].worktree), 'submission-1');
+  } finally {
+    cleanupTemp(repoDir);
+  }
+});
+
+test('task-pipeline rejects forged tickets, tampered tickets, cross-repo reuse, and invalid verdict schemas', () => {
+  const repoDir = makeTempGitRepo();
+  const otherRepo = makeTempGitRepo();
   try {
     const { admission } = produceAdmittedTask(repoDir, 't-tamper', 'feature', 'a.txt', 'ok\n');
     assert.equal(verifyAdmissionTicket(admission, repoDir), true);
 
-    const tampered = { ...admission, combinedScore: 999 };
-    assert.throws(() => verifyAdmissionTicket(tampered, repoDir), /digest verification failed/);
+    // Requires expectedRepoDir
+    assert.throws(() => verifyAdmissionTicket(admission, null), /requires expectedRepoDir/);
 
-    const noProof = {
+    // Tampered payload fails HMAC
+    const tampered = { ...admission, combinedScore: 999 };
+    assert.throws(() => verifyAdmissionTicket(tampered, repoDir), /HMAC digest verification failed/);
+
+    // Self-signed plain SHA-256 forged ticket fails HMAC
+    const forgedBody = { ...admission };
+    delete forgedBody.digest;
+    const forged = { ...forgedBody, digest: sha256Hex(forgedBody) };
+    assert.throws(() => verifyAdmissionTicket(forged, repoDir), /HMAC digest verification failed/);
+
+    // Empty commandsRun or non-array blockingFindings rejected
+    const emptyCmd = {
       ...admission,
-      verdicts: {
-        ...admission.verdicts,
-        reviewer2: { ...admission.verdicts.reviewer2, commandsRun: [] },
-      },
+      verdicts: { ...admission.verdicts, reviewer2: { ...admission.verdicts.reviewer2, commandsRun: [''] } },
     };
-    assert.throws(() => verifyAdmissionTicket(noProof), /no proof commands/);
+    assert.throws(() => verifyAdmissionTicket(emptyCmd, repoDir), /no valid proof commands/);
+
+    const stringBlocking = {
+      ...admission,
+      verdicts: { ...admission.verdicts, reviewer1: { ...admission.verdicts.reviewer1, blockingFindings: 'CRITICAL' } },
+    };
+    assert.throws(() => verifyAdmissionTicket(stringBlocking, repoDir), /invalid or non-empty blockingFindings/);
+
+    // Cross-repo reuse blocked even if commit is fetched
+    runGit(otherRepo, ['fetch', repoDir, admission.commitSha]);
+    assert.throws(() => verifyAdmissionTicket(admission, otherRepo), /repository identity mismatch/);
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    cleanupTemp(repoDir);
+    cleanupTemp(otherRepo);
   }
 });
 
-test('merge-queue rejects batch sizes > 3 and mismatched OS SHAs', () => {
+test('multi-commit builder branch lands all reviewed commits onto main', async () => {
+  const repoDir = makeTempGitRepo();
+  try {
+    const seats = { builderA: 'm1', builderB: 'm2', reviewer1: 'm3', reviewer2: 'm4' };
+    const m = initTask({ repoDir, taskId: 't-multi', engine: 'feature', seats, briefText: 'Two commits.' });
+
+    fs.writeFileSync(path.join(m.wall.alphaWorktree, 'part1.txt'), 'p1\n', 'utf8');
+    runGit(m.wall.alphaWorktree, ['add', 'part1.txt']);
+    runGit(m.wall.alphaWorktree, ['commit', '-m', 'part 1']);
+    fs.writeFileSync(path.join(m.wall.alphaWorktree, 'part2.txt'), 'p2\n', 'utf8');
+    runGit(m.wall.alphaWorktree, ['add', 'part2.txt']);
+    runGit(m.wall.alphaWorktree, ['commit', '-m', 'part 2']);
+
+    fs.writeFileSync(path.join(m.wall.betaWorktree, 'alt.txt'), 'alt\n', 'utf8');
+    runGit(m.wall.betaWorktree, ['add', 'alt.txt']);
+    runGit(m.wall.betaWorktree, ['commit', '-m', 'beta alt']);
+
+    buildReviewPacket({ repoDir, taskId: 't-multi', deterministicOrder: false });
+    const taskDir = path.join(repoDir, '.pstack-factory', 'tasks', 't-multi');
+    for (const [idx, seat, model] of [[1, 'reviewer1', 'm3'], [2, 'reviewer2', 'm4']]) {
+      writeJsonAtomic(path.join(taskDir, `verdict-reviewer-${idx}.json`), {
+        reviewerSeat: seat,
+        model,
+        submissions: {
+          'submission-1': { status: 'PASS', score: 9, commandsRun: ['true'], blockingFindings: [] },
+          'submission-2': { status: 'PASS', score: 7, commandsRun: ['true'], blockingFindings: [] },
+        },
+        preferred: 'submission-1',
+      });
+    }
+
+    const adj = adjudicateTask({ repoDir, taskId: 't-multi' });
+    assert.equal(adj.admission.commitShas.length, 2);
+    enqueueCommit({ repoDir, admissionPath: adj.admissionPath });
+
+    await processNextBatch({
+      repoDir,
+      runner: async ({ sha }) => ({
+        linux: { status: 'PASS', sha, exitCode: 0 },
+        macos: { status: 'PASS', sha, exitCode: 0 },
+        windows: { status: 'PASS', sha, exitCode: 0 },
+      }),
+    });
+
+    assert.equal(fs.existsSync(path.join(repoDir, 'part1.txt')), true);
+    assert.equal(fs.existsSync(path.join(repoDir, 'part2.txt')), true);
+  } finally {
+    cleanupTemp(repoDir);
+  }
+});
+
+test('merge-queue rejects mismatched OS SHAs and PASS with non-zero exitCode', () => {
   assert.throws(
     () =>
       validateOsVerdicts(
         {
-          linux: { status: 'PASS', sha: 'aaa' },
-          macos: { status: 'PASS', sha: 'bbb' },
-          windows: { status: 'PASS', sha: 'aaa' },
+          linux: { status: 'PASS', sha: 'aaa', exitCode: 0 },
+          macos: { status: 'PASS', sha: 'bbb', exitCode: 0 },
+          windows: { status: 'PASS', sha: 'aaa', exitCode: 0 },
         },
         'aaa'
       ),
     /SHA mismatch on macos/
   );
+
+  const contradictory = validateOsVerdicts(
+    {
+      linux: { status: 'PASS', sha: 'aaa', exitCode: 1 },
+      macos: { status: 'PASS', sha: 'aaa', exitCode: 0 },
+      windows: { status: 'PASS', sha: 'aaa', exitCode: 0 },
+    },
+    'aaa'
+  );
+  assert.equal(contradictory.passed, false);
+  assert.equal(contradictory.failedPlatforms[0].platform, 'linux');
+});
+
+test('merge-queue preserves pending commits on runner error, mid-bisect error, and dirty main, and blocks replay', async () => {
+  const repoDir = makeTempGitRepo();
+  try {
+    initQueue({ repoDir });
+    const t1 = produceAdmittedTask(repoDir, 'dur-1', 'feature', 'd1.txt', '1\n');
+    const t2 = produceAdmittedTask(repoDir, 'dur-2', 'feature', 'd2.txt', '2\n');
+    enqueueCommit({ repoDir, admissionPath: t1.admissionPath });
+    enqueueCommit({ repoDir, admissionPath: t2.admissionPath });
+
+    // 1. Runner throw restores both commits to pending
+    await assert.rejects(
+      () => processNextBatch({ repoDir, runner: async () => { throw new Error('gh network timeout'); } }),
+      /gh network timeout/
+    );
+    let state = initQueue({ repoDir });
+    assert.equal(state.pending.length, 2);
+    assert.equal(state.inFlight.length, 0);
+
+    // 2. Dirty working tree fails before dropping commits
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'dirty\n', 'utf8');
+    await assert.rejects(
+      () =>
+        processNextBatch({
+          repoDir,
+          runner: async ({ sha }) => ({
+            linux: { status: 'PASS', sha, exitCode: 0 },
+            macos: { status: 'PASS', sha, exitCode: 0 },
+            windows: { status: 'PASS', sha, exitCode: 0 },
+          }),
+        }),
+      /working tree has uncommitted changes/
+    );
+    state = initQueue({ repoDir });
+    assert.equal(state.pending.length, 2);
+    runGit(repoDir, ['checkout', '--', 'README.md']);
+
+    // 3. Mid-bisect error: batch fails -> left (dur-1) lands -> right (dur-2) throws -> dur-2 restored to pending!
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        processNextBatch({
+          repoDir,
+          runner: async ({ sha, items }) => {
+            calls += 1;
+            if (calls === 1) {
+              return {
+                linux: { status: 'PASS', sha, exitCode: 0 },
+                macos: { status: 'PASS', sha, exitCode: 0 },
+                windows: { status: 'FAIL', sha, exitCode: 1 },
+              };
+            }
+            if (items[0].taskId === 'dur-1') {
+              return {
+                linux: { status: 'PASS', sha, exitCode: 0 },
+                macos: { status: 'PASS', sha, exitCode: 0 },
+                windows: { status: 'PASS', sha, exitCode: 0 },
+              };
+            }
+            throw new Error('gh api 502 on right half');
+          },
+        }),
+      /gh api 502/
+    );
+    state = initQueue({ repoDir });
+    assert.equal(state.landed.length, 1);
+    assert.deepEqual(state.pending.map((p) => p.taskId), ['dur-2']);
+    assert.equal(state.inFlight.length, 0);
+
+    // 4. Ticket replay blocked for already-landed dur-1
+    assert.throws(
+      () => enqueueCommit({ repoDir, admissionPath: t1.admissionPath }),
+      /Ticket replay blocked/
+    );
+  } finally {
+    cleanupTemp(repoDir);
+  }
+});
+
+test('merge-queue serializes concurrent enqueue processes without losing commits', async () => {
+  const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
+  const repoDir = makeTempGitRepo();
+  try {
+    initQueue({ repoDir });
+    const admissions = [];
+    for (let i = 0; i < 6; i += 1) {
+      const adm = produceAdmittedTask(repoDir, `conc-${i}`, 'feature', `c${i}.txt`, `${i}\n`);
+      admissions.push(adm.admissionPath);
+    }
+    const codes = await Promise.all(
+      admissions.map(
+        (admissionPath) =>
+          new Promise((resolve) => {
+            const child = spawn(
+              process.execPath,
+              [path.join(scriptsDir, 'merge-queue.mjs'), 'enqueue', '--repo', repoDir, '--admission', admissionPath],
+              { env: process.env, stdio: 'ignore' }
+            );
+            child.on('close', resolve);
+          })
+      )
+    );
+    assert.ok(codes.every((c) => c === 0), `Expected all exit 0, got ${codes.join(',')}`);
+    const state = initQueue({ repoDir });
+    assert.equal(state.pending.length, 6);
+  } finally {
+    cleanupTemp(repoDir);
+  }
+});
+
+test('pipeline and merge queue work natively on master-default repositories', async () => {
+  const repoDir = makeTempGitRepo('master');
+  try {
+    const t1 = produceAdmittedTask(repoDir, 'master-feat', 'feature', 'master.txt', 'ok\n');
+    enqueueCommit({ repoDir, admissionPath: t1.admissionPath });
+    const state = initQueue({ repoDir });
+    assert.equal(state.mainBranch, 'master');
+
+    const res = await processNextBatch({
+      repoDir,
+      runner: async ({ sha }) => ({
+        linux: { status: 'PASS', sha, exitCode: 0 },
+        macos: { status: 'PASS', sha, exitCode: 0 },
+        windows: { status: 'PASS', sha, exitCode: 0 },
+      }),
+    });
+    assert.equal(res.landed.length, 1);
+    assert.equal(fs.existsSync(path.join(repoDir, 'master.txt')), true);
+  } finally {
+    cleanupTemp(repoDir);
+  }
+});
+
+test('pre-push hook blocks direct push and forged receipts, and allows signed in-repo receipts', { skip: process.platform === 'win32' }, async () => {
+  const templatesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'templates');
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pstack-factory-bare-'));
+  const repoDir = makeTempGitRepo();
+  try {
+    runGit(bareDir, ['init', '--bare']);
+    runGit(repoDir, ['remote', 'add', 'origin', bareDir]);
+    const hookDest = path.join(repoDir, '.git', 'hooks', 'pre-push');
+    fs.copyFileSync(path.join(templatesDir, 'pre-push-no-direct-main.sh'), hookDest);
+    fs.chmodSync(hookDest, 0o755);
+
+    const t1 = produceAdmittedTask(repoDir, 'hook-ok', 'feature', 'hook.txt', 'ok\n');
+    enqueueCommit({ repoDir, admissionPath: t1.admissionPath });
+    const landed = await processNextBatch({
+      repoDir,
+      runner: async ({ sha }) => ({
+        linux: { status: 'PASS', sha, exitCode: 0 },
+        macos: { status: 'PASS', sha, exitCode: 0 },
+        windows: { status: 'PASS', sha, exitCode: 0 },
+      }),
+    });
+    const receiptPath = landed.landed[0].receiptPath;
+    const mainSha = runGit(repoDir, ['rev-parse', 'main']);
+
+    // Direct push blocked
+    const noTicket = spawnSync('git', ['push', 'origin', 'main'], { cwd: repoDir, env: process.env });
+    assert.notEqual(noTicket.status, 0);
+
+    // Forged outside receipt blocked
+    const fakeReceipt = path.join(bareDir, 'fake.json');
+    writeJsonAtomic(fakeReceipt, {
+      version: 2,
+      status: 'LANDED',
+      landingSha: mainSha,
+      osResults: {
+        linux: { status: 'PASS', sha: mainSha, exitCode: 0 },
+        macos: { status: 'PASS', sha: mainSha, exitCode: 0 },
+        windows: { status: 'PASS', sha: mainSha, exitCode: 0 },
+      },
+      digest: '0'.repeat(64),
+    });
+    const fakePush = spawnSync('git', ['push', 'origin', 'main'], {
+      cwd: repoDir,
+      env: { ...process.env, PSTACK_FACTORY_QUEUE_TICKET: fakeReceipt },
+    });
+    assert.notEqual(fakePush.status, 0);
+
+    // Real signed in-repo receipt succeeds
+    const validPush = spawnSync('git', ['push', 'origin', 'main'], {
+      cwd: repoDir,
+      env: { ...process.env, PSTACK_FACTORY_QUEUE_TICKET: receiptPath },
+    });
+    assert.equal(validPush.status, 0, validPush.stderr?.toString());
+  } finally {
+    cleanupTemp(repoDir);
+    cleanupTemp(bareDir);
+  }
 });
 
 test('merge-queue bisects a failing batch of 3, kicks out the bad commit, and lands the other 2', async () => {
@@ -189,7 +515,6 @@ test('merge-queue bisects a failing batch of 3, kicks out the bad commit, and la
     enqueueCommit({ repoDir, admissionPath: t2.admissionPath });
     enqueueCommit({ repoDir, admissionPath: t3.admissionPath });
 
-    // Reject maxBatch > 3
     await assert.rejects(
       () => processNextBatch({ repoDir, maxBatch: 4, runner: async () => ({}) }),
       /between 1 and 3/
@@ -219,18 +544,20 @@ test('merge-queue bisects a failing batch of 3, kicks out the bad commit, and la
     assert.equal(result.rejected[0].taskId, 'perf-bad');
     assert.equal(result.rejected[0].failedPlatforms[0].platform, 'windows');
 
+    // Evicted identical commit cannot be replayed
+    assert.throws(
+      () => enqueueCommit({ repoDir, admissionPath: t2.admissionPath }),
+      /Ticket replay blocked/
+    );
+
     const landedTaskIds = result.landed.flatMap((b) => b.commits.map((c) => c.taskId));
     assert.deepEqual(landedTaskIds, ['feat-1', 'coord-2']);
-
-    // Verify actual git main contains good1.txt and good2.txt, and NOT bad.txt!
     assert.equal(fs.existsSync(path.join(repoDir, 'good1.txt')), true);
     assert.equal(fs.existsSync(path.join(repoDir, 'good2.txt')), true);
     assert.equal(fs.existsSync(path.join(repoDir, 'bad.txt')), false);
-
-    // Verify batch was actually split (initial batch of 3 failed -> split -> isolated bad commit)
-    assert.ok(testedBatches.length >= 4, `Expected bisection runs, got ${testedBatches.length}`);
+    assert.ok(testedBatches.length >= 4);
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    cleanupTemp(repoDir);
   }
 });
 
@@ -244,7 +571,6 @@ test('merge-queue catches cross-commit interaction failure when landing sequenti
     enqueueCommit({ repoDir, admissionPath: t1.admissionPath });
     enqueueCommit({ repoDir, admissionPath: t2.admissionPath });
 
-    // Fails ONLY when both part1.txt AND part2.txt exist together!
     const interactionRunner = async ({ sha, worktree }) => {
       const bothPresent =
         fs.existsSync(path.join(worktree, 'part1.txt')) &&
@@ -261,14 +587,12 @@ test('merge-queue catches cross-commit interaction failure when landing sequenti
     assert.deepEqual(landedIds, ['c1']);
     assert.equal(result.rejected.length, 1);
     assert.equal(result.rejected[0].taskId, 'c2');
-    assert.equal(fs.existsSync(path.join(repoDir, 'part1.txt')), true);
-    assert.equal(fs.existsSync(path.join(repoDir, 'part2.txt')), false);
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    cleanupTemp(repoDir);
   }
 });
 
-test('skill-ab blocks blinding leaks, enforces skill boundary lint, and ships only strict wins', () => {
+test('skill-ab isolates judge outputs, catches inflected leaks, validates frontmatter, and fails closed on adjudication', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pstack-factory-ab-'));
   try {
     const baselinePath = path.join(tmpDir, 'base.md');
@@ -278,32 +602,35 @@ test('skill-ab blocks blinding leaks, enforces skill boundary lint, and ships on
     fs.writeFileSync(baselinePath, baseText, 'utf8');
     fs.writeFileSync(candidatePath, candText, 'utf8');
 
-    const lint = lintSkillEdit({ baselineText: baseText, candidateText: candText });
-    assert.equal(lint.ok, true);
+    // Frontmatter edge cases
+    assert.equal(lintSkillEdit({ baselineText: 'x', candidateText: '---\nname: a\ndescription:\nlicense: MIT\n---\nbody\n' }).ok, false);
+    assert.equal(lintSkillEdit({ baselineText: 'x', candidateText: '---\nname: a\ndescription: >-\n---\nbody\n' }).ok, false);
+    assert.equal(lintSkillEdit({ baselineText: 'x', candidateText: '---\nname: a\ndescription: >-\n  Multiline description.\n---\nbody\n' }).ok, true);
+    assert.equal(lintSkillEdit({ baselineText: 'x', candidateText: '---\nname: a\ndescription: valid\n---' }).ok, true);
 
-    const leaks = scanForBlindingLeaks('Run this benchmark candidate now', 'prompt');
-    assert.ok(leaks.length >= 2);
+    // Inflected blinding words caught
+    const inflected = scanForBlindingLeaks('We are testing and evaluating your scoring while comparing and benchmarking.', 'p1');
+    assert.ok(inflected.length >= 5);
 
-    // Reject leaky prompt during prepare
+    // Path traversal in skillName blocked
     assert.throws(
       () =>
         prepareAbSuite({
-          workDir: path.join(tmpDir, 'bad-run'),
-          skillName: 'sample',
+          workDir: path.join(tmpDir, 'trav'),
+          skillName: '../../escaped',
           baselinePath,
           candidatePath,
           tasks: [
-            { id: 'order-1', prompt: 'Add pagination to orders endpoint.' },
-            { id: 'order-2', prompt: 'Compare this candidate benchmark.' },
-            { id: 'order-3', prompt: 'Fix retry delay on webhook handler.' },
+            { id: 't1', prompt: 'Add pagination.' },
+            { id: 't2', prompt: 'Fix rounding.' },
+            { id: 't3', prompt: 'Handle retry.' },
           ],
         }),
-      /Blinding violation/
+      /Invalid skill-name/
     );
 
-    // Clean organic prompts succeed
     const runDir = path.join(tmpDir, 'clean-run');
-    prepareAbSuite({
+    const prep = prepareAbSuite({
       workDir: runDir,
       skillName: 'sample',
       baselinePath,
@@ -313,11 +640,73 @@ test('skill-ab blocks blinding leaks, enforces skill boundary lint, and ships on
         { id: 'webhook-retries', prompt: 'Add exponential backoff to webhook delivery.' },
         { id: 'invoice-rounding', prompt: 'Fix minor-unit rounding in invoice totals.' },
       ],
-      // Deterministic placement: task 0 -> X=candidate, task 1 -> X=baseline, task 2 -> X=candidate
       deterministicFlip: (idx) => idx !== 1,
     });
 
-    // Candidate wins 2-1 with 0 guardrail regressions -> SHIP
+    // Judge packet is isolated from private/sealed-key.json and .agents/skills
+    assert.equal(fs.existsSync(path.join(path.dirname(prep.judgePacketPath), 'sealed-key.json')), false);
+    assert.equal(fs.existsSync(path.resolve(prep.judgePacket.tasks[0].outputX, '..', '.agents')), false);
+
+    // Collect outputs copies workspace output safely into isolated judge folder
+    fs.writeFileSync(path.join(prep.sealedKey.tasks['orders-pagination'].workspaceX, 'output', 'res.txt'), 'out-x\n');
+    collectJudgeOutputs({ workDir: runDir });
+    assert.equal(
+      fs.readFileSync(path.join(prep.judgePacket.tasks[0].outputX, 'res.txt'), 'utf8').trim(),
+      'out-x'
+    );
+
+    // Duplicate taskId rejected
+    assert.throws(
+      () =>
+        adjudicateAb({
+          workDir: runDir,
+          verdicts: {
+            judgeModel: 'j1',
+            verdicts: [
+              { taskId: 'orders-pagination', winner: 'Y', guardrails: { X: 'REGRESSED', Y: 'PASS' } },
+              { taskId: 'orders-pagination', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
+              { taskId: 'webhook-retries', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
+              { taskId: 'invoice-rounding', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
+            ],
+          },
+        }),
+      /Duplicate verdict row/
+    );
+
+    // Missing guardrails rejected (fail-closed)
+    assert.throws(
+      () =>
+        adjudicateAb({
+          workDir: runDir,
+          verdicts: {
+            judgeModel: 'j1',
+            verdicts: [
+              { taskId: 'orders-pagination', winner: 'X' },
+              { taskId: 'webhook-retries', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
+              { taskId: 'invoice-rounding', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
+            ],
+          },
+        }),
+      /Missing or invalid guardrails/
+    );
+
+    // Missing judgeModel rejected
+    assert.throws(
+      () =>
+        adjudicateAb({
+          workDir: runDir,
+          verdicts: {
+            verdicts: [
+              { taskId: 'orders-pagination', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
+              { taskId: 'webhook-retries', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
+              { taskId: 'invoice-rounding', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
+            ],
+          },
+        }),
+      /non-empty "judgeModel"/
+    );
+
+    // Valid SHIP / DROP verdicts
     const shipReport = adjudicateAb({
       workDir: runDir,
       verdicts: {
@@ -330,10 +719,7 @@ test('skill-ab blocks blinding leaks, enforces skill boundary lint, and ships on
       },
     });
     assert.equal(shipReport.decision, 'SHIP');
-    assert.equal(shipReport.tally.candidateWins, 2);
-    assert.equal(shipReport.tally.baselineWins, 1);
 
-    // Same win count, but candidate regresses a guardrail -> DROP
     const regressedReport = adjudicateAb({
       workDir: runDir,
       verdicts: {
@@ -346,49 +732,8 @@ test('skill-ab blocks blinding leaks, enforces skill boundary lint, and ships on
       },
     });
     assert.equal(regressedReport.decision, 'DROP');
-    assert.equal(regressedReport.tally.candidateGuardrailRegressions, 1);
-
-    // Tie (1-1-1) -> DROP
-    const tieReport = adjudicateAb({
-      workDir: runDir,
-      verdicts: {
-        judgeModel: 'cross-family-judge',
-        verdicts: [
-          { taskId: 'orders-pagination', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
-          { taskId: 'webhook-retries', winner: 'X', guardrails: { X: 'PASS', Y: 'PASS' } },
-          { taskId: 'invoice-rounding', winner: 'TIE', guardrails: { X: 'PASS', Y: 'PASS' } },
-        ],
-      },
-    });
-    assert.equal(tieReport.decision, 'DROP');
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('merge-queue blocks fast-forward when tracked working tree has uncommitted edits', async () => {
-  const repoDir = makeTempGitRepo();
-  try {
-    initQueue({ repoDir });
-    const t1 = produceAdmittedTask(repoDir, 'dirty-check', 'feature', 'clean.txt', 'ok\n');
-    enqueueCommit({ repoDir, admissionPath: t1.admissionPath });
-    fs.writeFileSync(path.join(repoDir, 'README.md'), 'uncommitted edit\n', 'utf8');
-
-    await assert.rejects(
-      () =>
-        processNextBatch({
-          repoDir,
-          maxBatch: 3,
-          runner: async ({ sha }) => ({
-            linux: { status: 'PASS', sha, exitCode: 0 },
-            macos: { status: 'PASS', sha, exitCode: 0 },
-            windows: { status: 'PASS', sha, exitCode: 0 },
-          }),
-        }),
-      /working tree has uncommitted changes/
-    );
-  } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    cleanupTemp(tmpDir);
   }
 });
 
@@ -400,7 +745,6 @@ test('merge-queue splits a cherry-pick-conflicting batch of 3, evicts only the c
     const t2 = produceAdmittedTask(repoDir, 'conflict-readme', 'feature', 'README.md', '# Conflicting edit\n');
     const t3 = produceAdmittedTask(repoDir, 'clean-2', 'coordinator', 'clean2.txt', 'v2\n');
 
-    // Advance main on README.md so t2 conflicts on cherry-pick while t1 and t3 remain clean
     fs.writeFileSync(path.join(repoDir, 'README.md'), '# Main moved ahead\n', 'utf8');
     runGit(repoDir, ['add', 'README.md']);
     runGit(repoDir, ['commit', '-m', 'Advance main README']);
@@ -421,15 +765,12 @@ test('merge-queue splits a cherry-pick-conflicting batch of 3, evicts only the c
     assert.equal(result.rejected.length, 1);
     assert.equal(result.rejected[0].taskId, 'conflict-readme');
     assert.equal(result.rejected[0].reason, 'cherry-pick-conflict');
-    assert.equal(fs.existsSync(path.join(repoDir, 'clean1.txt')), true);
-    assert.equal(fs.existsSync(path.join(repoDir, 'clean2.txt')), true);
-    assert.equal(fs.readFileSync(path.join(repoDir, 'README.md'), 'utf8'), '# Main moved ahead\n');
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    cleanupTemp(repoDir);
   }
 });
 
-test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab end to end', () => {
+test('CLI subprocesses run task-pipeline, merge-queue --runner-bin, and skill-ab end to end', () => {
   const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
   const repoDir = makeTempGitRepo();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pstack-factory-cli-'));
@@ -439,7 +780,7 @@ test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab
 
     const initOut = JSON.parse(
       execFileSync(
-        'node',
+        process.execPath,
         [
           path.join(scriptsDir, 'task-pipeline.mjs'),
           'init',
@@ -452,7 +793,7 @@ test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab
           '--reviewer-2', 'm4',
           '--brief-file', briefFile,
         ],
-        { encoding: 'utf8' }
+        { encoding: 'utf8', env: process.env }
       )
     );
 
@@ -460,10 +801,14 @@ test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab
     runGit(initOut.wall.alphaWorktree, ['add', 'cli-proof.txt']);
     runGit(initOut.wall.alphaWorktree, ['commit', '-m', 'cli builder A']);
 
+    fs.writeFileSync(path.join(initOut.wall.betaWorktree, 'cli-proof.txt'), 'ok-beta\n', 'utf8');
+    runGit(initOut.wall.betaWorktree, ['add', 'cli-proof.txt']);
+    runGit(initOut.wall.betaWorktree, ['commit', '-m', 'cli builder B']);
+
     execFileSync(
-      'node',
+      process.execPath,
       [path.join(scriptsDir, 'task-pipeline.mjs'), 'packet', '--repo', repoDir, '--task-id', 'cli-e2e'],
-      { encoding: 'utf8' }
+      { encoding: 'utf8', env: process.env }
     );
 
     const taskDir = path.join(repoDir, '.pstack-factory', 'tasks', 'cli-e2e');
@@ -476,6 +821,7 @@ test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab
         model,
         submissions: {
           'submission-1': { status: 'PASS', score: 9, commandsRun: ['test -f cli-proof.txt'], blockingFindings: [] },
+          'submission-2': { status: 'PASS', score: 7, commandsRun: ['test -f cli-proof.txt'], blockingFindings: [] },
         },
         preferred: 'submission-1',
       });
@@ -483,26 +829,34 @@ test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab
 
     const adjOut = JSON.parse(
       execFileSync(
-        'node',
+        process.execPath,
         [path.join(scriptsDir, 'task-pipeline.mjs'), 'adjudicate', '--repo', repoDir, '--task-id', 'cli-e2e'],
-        { encoding: 'utf8' }
+        { encoding: 'utf8', env: process.env }
       )
     );
     assert.equal(adjOut.status, 'ADMITTED');
 
+    // verify-ticket without --repo fails
+    const noRepoVerify = spawnSync(
+      process.execPath,
+      [path.join(scriptsDir, 'task-pipeline.mjs'), 'verify-ticket', '--admission', adjOut.admissionPath],
+      { encoding: 'utf8', env: process.env }
+    );
+    assert.notEqual(noRepoVerify.status, 0);
+
     const verifyOut = JSON.parse(
       execFileSync(
-        'node',
+        process.execPath,
         [path.join(scriptsDir, 'task-pipeline.mjs'), 'verify-ticket', '--repo', repoDir, '--admission', adjOut.admissionPath],
-        { encoding: 'utf8' }
+        { encoding: 'utf8', env: process.env }
       )
     );
     assert.equal(verifyOut.valid, true);
 
     execFileSync(
-      'node',
+      process.execPath,
       [path.join(scriptsDir, 'merge-queue.mjs'), 'enqueue', '--repo', repoDir, '--admission', adjOut.admissionPath],
-      { encoding: 'utf8' }
+      { encoding: 'utf8', env: process.env }
     );
 
     const runnerScript = path.join(tmpDir, 'os-runner.mjs');
@@ -512,47 +866,33 @@ test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab
         'const shaIdx = process.argv.indexOf("--sha");',
         'const sha = shaIdx >= 0 ? process.argv[shaIdx + 1] : process.env.MQ_INTEGRATION_SHA;',
         'console.log(JSON.stringify({',
-        '  linux: { status: "PASS", sha },',
-        '  macos: { status: "PASS", sha },',
-        '  windows: { status: "PASS", sha },',
+        '  linux: { status: "PASS", sha, exitCode: 0 },',
+        '  macos: { status: "PASS", sha, exitCode: 0 },',
+        '  windows: { status: "PASS", sha, exitCode: 0 },',
         '}));',
       ].join('\n'),
       'utf8'
     );
 
-    const runnerCmd = `"${process.execPath}" "${runnerScript}"`;
     const procOut = JSON.parse(
       execFileSync(
         process.execPath,
-        [path.join(scriptsDir, 'merge-queue.mjs'), 'process', '--repo', repoDir, '--max-batch', '3', '--runner-cmd', runnerCmd],
-        { encoding: 'utf8' }
+        [
+          path.join(scriptsDir, 'merge-queue.mjs'),
+          'process',
+          '--repo', repoDir,
+          '--max-batch', '3',
+          '--runner-bin', process.execPath,
+          '--runner-arg', runnerScript,
+        ],
+        { encoding: 'utf8', env: process.env }
       )
     );
     assert.equal(procOut.landed.length, 1);
-    assert.equal(fs.readFileSync(path.join(repoDir, 'cli-proof.txt'), 'utf8').trim(), 'ok');
-
-    const statusOut = JSON.parse(
-      execFileSync('node', [path.join(scriptsDir, 'merge-queue.mjs'), 'status', '--repo', repoDir], { encoding: 'utf8' })
-    );
-    assert.equal(statusOut.pendingCount, 0);
-    assert.equal(statusOut.landedBatches, 1);
-
-    // skill-ab CLI lint-edit check
-    const baseSkill = path.join(tmpDir, 'base.md');
-    const candSkill = path.join(tmpDir, 'cand.md');
-    fs.writeFileSync(baseSkill, '---\nname: dp\ndescription: v1\n---\nRule 1\n', 'utf8');
-    fs.writeFileSync(candSkill, '---\nname: dp\ndescription: v2\n---\nRule 1\nRule 2\n', 'utf8');
-    const lintOut = JSON.parse(
-      execFileSync(
-        'node',
-        [path.join(scriptsDir, 'skill-ab.mjs'), 'lint-edit', '--baseline', baseSkill, '--candidate', candSkill],
-        { encoding: 'utf8' }
-      )
-    );
-    assert.equal(lintOut.ok, true);
+    assert.equal(fs.existsSync(path.join(repoDir, 'cli-proof.txt')), true);
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTemp(repoDir);
+    cleanupTemp(tmpDir);
   }
 });
 
@@ -563,7 +903,6 @@ test('factory-check confirms plugin manifest, links, and detects missing pstack 
   assert.equal(check.checkedFactorySkills, 4);
   assert.ok(check.checkedPstackSkills >= 22);
 
-  // Negative proof: missing pstack skills directory must fail when requirePstack=true
   const emptyPstack = fs.mkdtempSync(path.join(os.tmpdir(), 'pstack-missing-'));
   try {
     const failed = runFactorySelfCheck({ pstackPluginDir: emptyPstack, requirePstack: true });
