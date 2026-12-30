@@ -51,9 +51,11 @@ test("MCP App server exposes UI resource, runs live demo sandbox, and enforces s
       demoSandboxExists?: boolean;
       activeRepo?: {
         path: string;
+        mainVerifiedByReceipt: boolean;
         principles: unknown[];
         goals: unknown[];
-        tasks: Array<{ taskId: string }>;
+        tasks: Array<{ taskId: string; title: string; summary: string }>;
+        skillAbRuns: Array<{ runId: string; breakdown: Array<{ taskId: string; rationale: string }> }>;
         counts: {
           landedCommits: number;
           evictedCommits: number;
@@ -65,9 +67,14 @@ test("MCP App server exposes UI resource, runs live demo sandbox, and enforces s
     };
     assert.equal(demoSc.demoSandboxExists, true);
     assert.ok(demoSc.activeRepo);
+    assert.equal(demoSc.activeRepo.mainVerifiedByReceipt, true);
     assert.equal(demoSc.activeRepo.principles.length, 3);
     assert.equal(demoSc.activeRepo.goals.length, 3);
     assert.equal(demoSc.activeRepo.tasks.length, 4);
+    assert.ok(demoSc.activeRepo.tasks[0]!.title.length > 0);
+    assert.ok(demoSc.activeRepo.tasks[0]!.summary.length > 0);
+    assert.equal(demoSc.activeRepo.skillAbRuns.length, 2);
+    assert.equal(demoSc.activeRepo.skillAbRuns[0]!.breakdown.length, 3);
     assert.equal(demoSc.activeRepo.counts.landedCommits, 2);
     assert.equal(demoSc.activeRepo.counts.evictedCommits, 1);
     assert.equal(demoSc.activeRepo.counts.pendingQueue, 1);

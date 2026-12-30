@@ -17,14 +17,15 @@ import type {
 } from "./core/types.js";
 import { PipelineDiagram } from "./ui/PipelineDiagram.js";
 import { QueuePanel, SkillsPanel, TasksPanel, TrailPanel } from "./ui/Panels.js";
+import { buildOverviewHighlights, buildOverviewStatus } from "./ui/humanize.js";
 import "./ui/theme.css";
 
 const TABS: Array<{ id: FactoryTab; label: string; shortLabel: string; keyHint: string }> = [
-  { id: "pipeline", label: "Pipeline", shortLabel: "Pipeline", keyHint: "1" },
-  { id: "tasks", label: "Tasks 2x2", shortLabel: "Tasks", keyHint: "2" },
-  { id: "queue", label: "Merge Queue", shortLabel: "Queue", keyHint: "3" },
-  { id: "skills", label: "Skills & A/B", shortLabel: "Skills", keyHint: "4" },
-  { id: "trail", label: "Trail", shortLabel: "Trail", keyHint: "5" },
+  { id: "pipeline", label: "Overview", shortLabel: "Overview", keyHint: "1" },
+  { id: "tasks", label: "Reviews", shortLabel: "Reviews", keyHint: "2" },
+  { id: "queue", label: "Release Queue", shortLabel: "Queue", keyHint: "3" },
+  { id: "skills", label: "Rules & Tests", shortLabel: "Rules", keyHint: "4" },
+  { id: "trail", label: "Activity", shortLabel: "Activity", keyHint: "5" },
 ];
 
 function structuredOf(result: unknown): Record<string, unknown> | null {
@@ -64,6 +65,7 @@ function PstackFactoryApp() {
   const [canMessage, setCanMessage] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [tab, setTab] = useState<FactoryTab>("pipeline");
+  const [showDiagram, setShowDiagram] = useState(false);
 
   const [pstackHealth, setPstackHealth] = useState<PstackHealth>({
     ok: true,
@@ -163,7 +165,6 @@ function PstackFactoryApp() {
     [applyPayload, callTool, showError, tab],
   );
 
-  // Keyboard shortcuts: 1-5 tabs, r refresh (respects busy)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -275,34 +276,31 @@ function PstackFactoryApp() {
     [canMessage, copyText, showNotice],
   );
 
-  const openFileInHost = useCallback(
-    async (absPath: string) => {
-      const app = appRef.current;
-      if (!app) return;
-      try {
-        const uri = `file://${absPath}`;
-        const auxApp = app as unknown as {
-          request: (
-            req: { method: string; params: Record<string, unknown> },
-            schema: z.ZodTypeAny,
-          ) => Promise<{ isError?: boolean }>;
-        };
-        const res = await auxApp.request(
-          {
-            method: "com.google.antigravity/toggle-aux-pane",
-            params: { tabType: "fileView", uri },
-          },
-          z.object({ isError: z.boolean().optional() }).passthrough(),
-        );
-        if (res?.isError) {
-          setCopyFallback({ label: "File path", text: absPath });
-        }
-      } catch {
+  const openFileInHost = useCallback(async (absPath: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const uri = `file://${absPath}`;
+      const auxApp = app as unknown as {
+        request: (
+          req: { method: string; params: Record<string, unknown> },
+          schema: z.ZodTypeAny,
+        ) => Promise<{ isError?: boolean }>;
+      };
+      const res = await auxApp.request(
+        {
+          method: "com.google.antigravity/toggle-aux-pane",
+          params: { tabType: "fileView", uri },
+        },
+        z.object({ isError: z.boolean().optional() }).passthrough(),
+      );
+      if (res?.isError) {
         setCopyFallback({ label: "File path", text: absPath });
       }
-    },
-    [],
-  );
+    } catch {
+      setCopyFallback({ label: "File path", text: absPath });
+    }
+  }, []);
 
   const handleAddRepo = async () => {
     const trimmed = repoInput.trim();
@@ -342,7 +340,7 @@ function PstackFactoryApp() {
     try {
       const data = await callTool("app_create_demo", {});
       applyPayload(data);
-      showNotice("Loaded live sandbox: 4 tasks, Windows bisection eviction, and 2 blind A/B runs.");
+      showNotice("Loaded demo project with 4 reviewed tasks, 1 blocked Windows failure, and 2 rule tests.");
     } catch (err) {
       showError((err as Error).message);
     } finally {
@@ -375,7 +373,7 @@ function PstackFactoryApp() {
         ...params,
       });
       applyPayload(data);
-      showNotice(`Initialized isolated 2x2 clones for ${params.taskId}.`);
+      showNotice(`Prepared isolated workspaces for ${params.taskId}.`);
       return true;
     } catch (err) {
       showError((err as Error).message);
@@ -402,7 +400,7 @@ function PstackFactoryApp() {
     try {
       const data = await callTool("app_enqueue_task", { repo: activeRepo.path, taskId });
       applyPayload(data);
-      showNotice(`Queued ${taskId}.`);
+      showNotice(`Added ${taskId} to the release queue.`);
     } catch (err) {
       showError((err as Error).message);
     } finally {
@@ -416,7 +414,7 @@ function PstackFactoryApp() {
     try {
       const data = await callTool("app_init_queue", { repo: activeRepo.path });
       applyPayload(data);
-      showNotice("Initialized queue state.");
+      showNotice("Release queue is ready.");
     } catch (err) {
       showError((err as Error).message);
     } finally {
@@ -434,7 +432,7 @@ function PstackFactoryApp() {
     try {
       const data = await callTool("app_install_templates", { repo: activeRepo.path, ...opts });
       applyPayload(data);
-      showNotice("Installed enforcement template.");
+      showNotice("Installed repository protection.");
     } catch (err) {
       showError((err as Error).message);
     } finally {
@@ -448,7 +446,7 @@ function PstackFactoryApp() {
     try {
       const data = await callTool("app_bootstrap_docs", { repo: activeRepo.path, ...opts });
       applyPayload(data);
-      showNotice("Bootstrapped judgment documentation.");
+      showNotice("Created starter project rules and goals.");
     } catch (err) {
       showError((err as Error).message);
     } finally {
@@ -511,18 +509,69 @@ function PstackFactoryApp() {
 
   const renderEmptyRepoCta = () => (
     <div className="pf-empty">
-      <div style={{ fontWeight: 600 }}>No repository attached yet</div>
-      <div className="pf-muted">Attach a local git repository or load the live demo sandbox.</div>
+      <div style={{ fontWeight: 600 }}>No project attached yet</div>
+      <div className="pf-muted">Attach a local git repository or load the sample demo project to see how it works.</div>
       <div className="pf-controls">
         <button className="pf-btn sm primary" disabled={busy} onClick={handleSandboxClick}>
-          Load Live Sandbox
+          Try Sample Project
         </button>
         <button className="pf-btn sm" onClick={() => setAddRepoOpen(true)}>
-          Attach Repository
+          Attach Repo
         </button>
       </div>
     </div>
   );
+
+  const overviewStatus = activeRepo ? buildOverviewStatus(activeRepo) : null;
+  const overviewHighlights = activeRepo ? buildOverviewHighlights(activeRepo) : [];
+  const missingSetup: Array<{ id: string; label: string; hint: string; action: () => void; btn: string }> = activeRepo
+    ? [
+        ...(!activeRepo.principlesFile
+          ? [
+              {
+                id: "principles",
+                label: "Add project principles",
+                hint: "Guide design tradeoffs in docs/design-principles.md",
+                action: () => void handleBootstrapDocs({ principles: true }),
+                btn: "Create file",
+              },
+            ]
+          : []),
+        ...(!activeRepo.goalsFile
+          ? [
+              {
+                id: "goals",
+                label: "Add measurable goals",
+                hint: "Define success metrics in docs/project-goals.md",
+                action: () => void handleBootstrapDocs({ goals: true }),
+                btn: "Create file",
+              },
+            ]
+          : []),
+        ...(!activeRepo.hasPrePushHook
+          ? [
+              {
+                id: "hook",
+                label: `Block direct pushes to ${activeRepo.queue.mainBranch}`,
+                hint: "Require a 3-OS verified receipt before pushing",
+                action: () => selectTab("queue"),
+                btn: "Configure",
+              },
+            ]
+          : []),
+        ...(!activeRepo.hasMatrixWorkflow
+          ? [
+              {
+                id: "workflow",
+                label: "Add 3-OS GitHub Actions tests",
+                hint: "Test every release batch on Linux, macOS, and Windows",
+                action: () => void handleInstallTemplates({ matrixWorkflow: true }),
+                btn: "Install",
+              },
+            ]
+          : []),
+      ]
+    : [];
 
   return (
     <div className="pf-shell" data-theme={theme}>
@@ -532,10 +581,10 @@ function PstackFactoryApp() {
           <span className="pf-brand-title">pstack Factory</span>
           <span className={`pf-live-dot ${connected ? "" : "idle"}`} title={connected ? "Connected" : "Connecting"} />
           <span className="pf-sep" />
-          <span className="pf-mono pf-muted pf-branch-badge">
+          <span className="pf-mono pf-muted pf-branch-badge" title={activeRepo ? `${activeRepo.branch} @ ${activeRepo.mainSha}` : undefined}>
             {activeRepo
               ? `${activeRepo.branch}@${activeRepo.mainSha}`
-              : `pstack ${pstackHealth.checkedPstackSkills}/${pstackHealth.checkedPstackSkills}`}
+              : `${pstackHealth.checkedPstackSkills} skills ready`}
           </span>
         </div>
 
@@ -549,7 +598,7 @@ function PstackFactoryApp() {
             >
               {repos.map((r) => (
                 <option key={r.path} value={r.path}>
-                  {r.name}{r.isDemo ? " · sandbox" : ""}
+                  {r.name}{r.isDemo ? " · sample" : ""}
                 </option>
               ))}
             </select>
@@ -559,7 +608,7 @@ function PstackFactoryApp() {
               className="pf-btn sm ghost"
               disabled={busy}
               onClick={handleRemoveRepo}
-              title={`Detach ${activeRepo.name} from registry`}
+              title={`Detach ${activeRepo.name} from list`}
             >
               Detach
             </button>
@@ -602,7 +651,7 @@ function PstackFactoryApp() {
 
       {confirmSandboxReset && (
         <div className="pf-confirm-bar">
-          <span>Reset demo sandbox? This wipes local files in demo-sandbox and recreates it.</span>
+          <span>Reset sample sandbox? This wipes local files in demo-sandbox and recreates it.</span>
           <div className="pf-controls">
             <button className="pf-btn sm primary" disabled={busy} onClick={() => void executeCreateDemo()}>
               Confirm Reset
@@ -691,132 +740,184 @@ function PstackFactoryApp() {
 
           {tab === "pipeline" && (
             <>
-              {!activeRepo && (
-                <div className="pf-empty-bar">
-                  <div>
-                    <div style={{ fontWeight: 600 }}>No repository attached yet</div>
-                    <div className="pf-muted" style={{ fontSize: 12 }}>
-                      Load a live git sandbox to test 2x2 review, 3-OS bisection, and blind skill A/B runs, or attach a repo.
-                    </div>
-                  </div>
-                  <div className="pf-controls">
-                    <button className="pf-btn sm primary" disabled={busy} onClick={handleSandboxClick}>
-                      Load Live Sandbox
-                    </button>
-                    <button className="pf-btn sm" onClick={() => setAddRepoOpen(true)}>
-                      Attach Repository
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <PipelineDiagram
-                repo={activeRepo}
-                pstackHealth={pstackHealth}
-                onSelectTab={selectTab}
-              />
-
-              {activeRepo && (
+              {!activeRepo ? (
                 <>
+                  <div className="pf-empty-bar">
+                    <div>
+                      <div style={{ fontWeight: 600 }}>Safe, independently reviewed AI shipping</div>
+                      <div className="pf-muted" style={{ fontSize: 12 }}>
+                        Attach a git repository or load the sample project to see independent AI reviews, 3-OS release checks, and rule tests.
+                      </div>
+                    </div>
+                    <div className="pf-controls">
+                      <button className="pf-btn sm primary" disabled={busy} onClick={handleSandboxClick}>
+                        Try Sample Project
+                      </button>
+                      <button className="pf-btn sm" onClick={() => setAddRepoOpen(true)}>
+                        Attach Repo
+                      </button>
+                    </div>
+                  </div>
+                  <PipelineDiagram
+                    repo={null}
+                    pstackHealth={pstackHealth}
+                    onSelectTab={selectTab}
+                  />
+                </>
+              ) : (
+                <>
+                  {/* 1. Plain-English Status Hero */}
+                  {overviewStatus && (
+                    <div className={`pf-hero-status ${overviewStatus.tone}`}>
+                      <div className="pf-hero-copy">
+                        <div className="pf-hero-heading">
+                          <span className={`pf-dot ${overviewStatus.tone || "ok"}`} style={{ marginTop: 7 }} />
+                          <span className="pf-hero-title">{overviewStatus.headline}</span>
+                        </div>
+                        <div className="pf-muted">{overviewStatus.detail}</div>
+                      </div>
+                      <button
+                        className="pf-btn sm primary"
+                        onClick={() => selectTab(overviewStatus.ctaTab)}
+                      >
+                        {overviewStatus.ctaLabel}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* 2. Four Plain Metrics with Human Context */}
                   <div className="pf-metrics">
-                    <div className="pf-metric">
+                    <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
                       <div className="pf-metric-val ok">{activeRepo.counts.landedCommits}</div>
-                      <div className="pf-metric-label">Landed on {activeRepo.queue.mainBranch}</div>
-                    </div>
-                    <div className="pf-metric">
-                      <div className="pf-metric-val">{activeRepo.counts.pendingQueue}/3</div>
-                      <div className="pf-metric-label">Queue batch tray</div>
-                    </div>
-                    <div className="pf-metric">
+                      <div className="pf-metric-label">Shipped to {activeRepo.queue.mainBranch}</div>
+                      <div className="pf-metric-sub">
+                        {activeRepo.mainVerifiedByReceipt ? "Linux, macOS, Windows green" : "Verified batches"}
+                      </div>
+                    </button>
+                    <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
+                      <div className="pf-metric-val">{activeRepo.counts.pendingQueue}</div>
+                      <div className="pf-metric-label">Waiting to ship</div>
+                      <div className="pf-metric-sub">
+                        {activeRepo.counts.pendingQueue === 0 ? "Queue clear" : "Max 3 per test batch"}
+                      </div>
+                    </button>
+                    <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
                       <div className={`pf-metric-val ${activeRepo.counts.evictedCommits > 0 ? "err" : ""}`}>
                         {activeRepo.counts.evictedCommits}
                       </div>
-                      <div className="pf-metric-label">Bisect evicted</div>
-                    </div>
-                    <div className="pf-metric">
-                      <div className="pf-metric-val">
-                        {activeRepo.principles.length} / {activeRepo.goals.length}
+                      <div className="pf-metric-label">Caught &amp; blocked</div>
+                      <div className="pf-metric-sub">
+                        {activeRepo.counts.evictedCommits === 0 ? "Zero broken commits" : "Isolated automatically"}
                       </div>
-                      <div className="pf-metric-label">DP cards / Goals</div>
-                    </div>
-                    <div className="pf-metric">
-                      <div className="pf-metric-val">
-                        {activeRepo.counts.shippedSkills} / {activeRepo.counts.droppedSkills}
+                    </button>
+                    <button className="pf-metric pf-metric-btn" onClick={() => selectTab("skills")}>
+                      <div className="pf-metric-val">{activeRepo.skillAbRuns.length}</div>
+                      <div className="pf-metric-label">Rule A/B tests</div>
+                      <div className="pf-metric-sub">
+                        {activeRepo.skillAbRuns.length === 0
+                          ? "None run yet"
+                          : `${activeRepo.counts.shippedSkills} kept · ${activeRepo.counts.droppedSkills} rejected`}
                       </div>
-                      <div className="pf-metric-label">A/B Ship / Drop</div>
-                    </div>
+                    </button>
                   </div>
 
-                  <div className="pf-grid-3">
-                    <div className="pf-engine-card">
-                      <div className="pf-engine-rail" style={{ background: "var(--ws-coord)" }} />
-                      <div className="pf-row">
-                        <span style={{ fontWeight: 600 }}>Coordinator</span>
-                        <span className="pf-mono pf-muted">
-                          {activeRepo.counts.coordinatorTasks === 1 ? "1 task" : `${activeRepo.counts.coordinatorTasks} tasks`}
-                        </span>
-                      </div>
-                      <div className="pf-muted">
-                        Strategy, triage, audits, and empirical spikes grounded in principles and goals.
-                      </div>
+                  {/* 3. Plain-English Recent Outcomes */}
+                  <div className="pf-section">
+                    <div className="pf-section-head">
                       <div>
-                        <button
-                          className="pf-btn sm"
-                          onClick={() =>
-                            dispatchPrompt(
-                              `/factory Run Coordinator triage and empirical-research check in ${activeRepo.path}.`,
-                              "Dispatched Coordinator",
-                            )
-                          }
-                        >
-                          {canMessage ? "Run Coordinator" : "Copy Prompt"}
+                        <h2 className="pf-section-title">What happened recently</h2>
+                        <div className="pf-section-sub">
+                          Plain summary of shipped work, blocked failures, and rule tests in {activeRepo.name}.
+                        </div>
+                      </div>
+                      <button className="pf-btn sm ghost" onClick={() => selectTab("trail")}>
+                        Full activity log →
+                      </button>
+                    </div>
+                    {overviewHighlights.length === 0 ? (
+                      <div className="pf-empty">
+                        <div style={{ fontWeight: 600 }}>No activity yet in {activeRepo.name}</div>
+                        <div className="pf-muted">Start an independently reviewed task to see results here.</div>
+                        <button className="pf-btn sm primary" onClick={() => selectTab("tasks")}>
+                          Start a reviewed task
                         </button>
                       </div>
-                    </div>
+                    ) : (
+                      <div className="pf-list">
+                        {overviewHighlights.map((item) => (
+                          <button
+                            key={item.id}
+                            className="pf-list-row pf-clickable-row"
+                            onClick={() => selectTab(item.tab)}
+                          >
+                            <div className="pf-row">
+                              <div className="pf-row-left">
+                                <span className={`pf-dot ${item.dotCls}`} />
+                                <span className={`pf-tag ${item.badgeCls}`}>{item.badge}</span>
+                                <span style={{ fontWeight: 600, color: "var(--fg)" }}>{item.title}</span>
+                              </div>
+                              {item.time && <span className="pf-mono pf-faint">{item.time}</span>}
+                            </div>
+                            <div className="pf-muted" style={{ textAlign: "left" }}>{item.subtitle}</div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
 
-                    <div className="pf-engine-card">
-                      <div className="pf-engine-rail" style={{ background: "var(--ws-feature)" }} />
-                      <div className="pf-row">
-                        <span style={{ fontWeight: 600 }}>Feature Engine</span>
-                        <span className="pf-mono pf-muted">
-                          {activeRepo.counts.featureTasks === 1 ? "1 task" : `${activeRepo.counts.featureTasks} tasks`}
-                        </span>
+                  {/* 4. Optional Setup Checklist (only shown when something is missing) */}
+                  {missingSetup.length > 0 && (
+                    <div className="pf-section">
+                      <div className="pf-section-head">
+                        <div>
+                          <h2 className="pf-section-title">Optional setup ({missingSetup.length} remaining)</h2>
+                          <div className="pf-section-sub">
+                            Guardrails and project rules that help AI models make better decisions automatically.
+                          </div>
+                        </div>
                       </div>
-                      <div className="pf-muted">
-                        Builds and fixes routed through two blind builders and two independent reviewers.
-                      </div>
-                      <div>
-                        <button className="pf-btn sm" onClick={() => selectTab("tasks")}>
-                          Open 2x2 Gate
-                        </button>
+                      <div className="pf-list">
+                        {missingSetup.map((step) => (
+                          <div key={step.id} className="pf-list-row" style={{ padding: "10px 14px" }}>
+                            <div className="pf-row">
+                              <div>
+                                <div style={{ fontWeight: 500 }}>{step.label}</div>
+                                <div className="pf-muted" style={{ fontSize: 12 }}>{step.hint}</div>
+                              </div>
+                              <button className="pf-btn sm" disabled={busy} onClick={step.action}>
+                                {step.btn}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     </div>
+                  )}
 
-                    <div className="pf-engine-card">
-                      <div className="pf-engine-rail" style={{ background: "var(--ws-perf)" }} />
-                      <div className="pf-row">
-                        <span style={{ fontWeight: 600 }}>Performance Engine</span>
-                        <span className="pf-mono pf-muted">
-                          {activeRepo.counts.performanceTasks === 1 ? "1 task" : `${activeRepo.counts.performanceTasks} tasks`}
-                        </span>
-                      </div>
-                      <div className="pf-muted">
-                        Measured speedups vetted with benchmark-checklist and hillclimb harnesses.
-                      </div>
+                  {/* 5. Collapsible Architecture Diagram ("How this works") */}
+                  <div className="pf-section">
+                    <div className="pf-section-head">
                       <div>
-                        <button
-                          className="pf-btn sm"
-                          onClick={() =>
-                            dispatchPrompt(
-                              `/factory Run Performance Engine against docs/project-goals.md in ${activeRepo.path} using benchmark-checklist and hillclimb.`,
-                              "Dispatched Performance Engine",
-                            )
-                          }
-                        >
-                          {canMessage ? "Run Perf Engine" : "Copy Prompt"}
-                        </button>
+                        <h2 className="pf-section-title">How the pipeline works</h2>
+                        <div className="pf-section-sub">
+                          Interactive blueprint of parallel workstreams, blind 2x2 reviews, 3-OS release bisection, and rule A/B tests.
+                        </div>
                       </div>
+                      <button
+                        className="pf-btn sm"
+                        aria-expanded={showDiagram}
+                        onClick={() => setShowDiagram((v) => !v)}
+                      >
+                        {showDiagram ? "Hide diagram" : "Show diagram"}
+                      </button>
                     </div>
+                    {showDiagram && (
+                      <PipelineDiagram
+                        repo={activeRepo}
+                        pstackHealth={pstackHealth}
+                        onSelectTab={selectTab}
+                      />
+                    )}
                   </div>
                 </>
               )}
@@ -880,14 +981,14 @@ function PstackFactoryApp() {
 
       <footer className="pf-footer">
         <span>
-          <kbd className="pf-kbd">1</kbd>–<kbd className="pf-kbd">5</kbd> views ·{" "}
+          <kbd className="pf-kbd">1</kbd>–<kbd className="pf-kbd">5</kbd> tabs ·{" "}
           <kbd className="pf-kbd">R</kbd> refresh
         </span>
         <span className="pf-mono">
           {pstackHealth.ok
-            ? `pstack ${pstackHealth.checkedPstackSkills}/${pstackHealth.checkedPstackSkills} verified`
+            ? `${pstackHealth.checkedPstackSkills} skills active`
             : "pstack check failed"}{" "}
-          · 4-model wall · 3-OS bisect
+          · independent review · 3-OS checks
         </span>
       </footer>
     </div>

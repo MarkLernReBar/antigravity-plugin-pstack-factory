@@ -59,6 +59,8 @@ export interface ReviewerSummary {
 
 export interface TaskSnapshot {
   taskId: string;
+  title: string;
+  summary: string;
   engine: EngineKind;
   baseSha: string;
   seats: SeatMap;
@@ -162,6 +164,14 @@ export interface QueueSnapshot {
   rejected: RejectedQueueItem[];
 }
 
+export interface SkillAbTaskResult {
+  taskId: string;
+  judgeWinnerSlot: string;
+  unblindedWinner: "candidate" | "baseline" | "tie" | string;
+  candidateGuardrail: string;
+  rationale: string;
+}
+
 export interface SkillAbSnapshot {
   runId: string;
   skillName: string;
@@ -175,6 +185,7 @@ export interface SkillAbSnapshot {
     ties: number;
     candidateGuardrailRegressions: number;
   };
+  breakdown: SkillAbTaskResult[];
   decidedAt: string | null;
 }
 
@@ -194,6 +205,7 @@ export interface ActiveRepoSnapshot {
   isDemo: boolean;
   branch: string;
   mainSha: string;
+  mainVerifiedByReceipt: boolean;
   hasPrePushHook: boolean;
   hasCustomPrePushHook: boolean;
   hasMatrixWorkflow: boolean;

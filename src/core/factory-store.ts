@@ -46,6 +46,7 @@ import type {
   ReviewerSummary,
   ReviewerVerdictDetail,
   SkillAbSnapshot,
+  SkillAbTaskResult,
   TaskDetailPayload,
   TaskSnapshot,
   TaskSubmissionDetail,
@@ -198,6 +199,39 @@ function unescapeTsvDisplayCell(raw: string): string {
   return raw.replace(/^'(?=[=+\-@"])/, "");
 }
 
+function humanizeTaskSlug(slug: string): string {
+  const cleaned = slug
+    .replace(/^(feat|coord|perf)-/i, "")
+    .replace(/[-_]+/g, " ")
+    .trim();
+  if (!cleaned) return slug;
+  const spaced = cleaned.replace(/\b(ci|os|ui|ux|api|mcp|tsv|sha|pr|prs|ab)\b/gi, (m) =>
+    m.toUpperCase(),
+  );
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function extractBriefSummary(taskDir: string): string {
+  for (const cand of [
+    join(taskDir, "brief.md"),
+    join(taskDir, "review", "brief.md"),
+    join(taskDir, "prompt-alpha.md"),
+  ]) {
+    if (!existsSync(cand)) continue;
+    const raw = readFileSync(cand, "utf8");
+    const specIdx = raw.search(/^##\s+Specification\b/mi);
+    const body = specIdx >= 0 ? raw.slice(specIdx).replace(/^##\s+Specification\b.*$/mi, "") : raw;
+    for (const line of body.split(/\r?\n/)) {
+      const trimmed = line.trim().replace(/^[-*]\s+/, "").replace(/^#+\s+/, "");
+      if (!trimmed) continue;
+      if (/^Work strictly inside your assigned/i.test(trimmed)) continue;
+      if (/^Follow docs\/design-principles\.md/i.test(trimmed)) continue;
+      return trimmed.length > 160 ? `${trimmed.slice(0, 157)}...` : trimmed;
+    }
+  }
+  return "";
+}
+
 function parseDecisionsTsv(filePath: string): DecisionRow[] {
   if (!existsSync(filePath)) return [];
   const raw = readFileSync(filePath, "utf8");
@@ -216,7 +250,7 @@ function parseDecisionsTsv(filePath: string): DecisionRow[] {
       result: unescapeTsvDisplayCell(result),
     });
   }
-  return rows.reverse();
+  return rows.sort((a, b) => b.ts.localeCompare(a.ts));
 }
 
 export class FactoryStore {
@@ -610,6 +644,34 @@ export class FactoryStore {
       : { cards: [], referenceCaseCount: 0 };
     const goals = hasGoals ? parseProjectGoals(readFileSync(goalsPath, "utf8")) : [];
 
+    // Merge any standalone landed receipts in .pstack-factory/queue/receipts/*.json
+    const landedByKey = new Map<string, LandedBatch>();
+    for (const batch of rawQueue?.landed ?? []) {
+      landedByKey.set(`${batch.batchId}:${batch.landingSha}`, batch);
+    }
+    const receiptsDir = join(absPath, ".pstack-factory", "queue", "receipts");
+    if (existsSync(receiptsDir)) {
+      for (const file of readdirSync(receiptsDir)) {
+        if (!file.endsWith(".json")) continue;
+        const rec = safeReadJson<LandedBatch & { status?: string }>(join(receiptsDir, file));
+        if (!rec || rec.status !== "LANDED" || !rec.batchId || !rec.landingSha) continue;
+        const key = `${rec.batchId}:${rec.landingSha}`;
+        if (!landedByKey.has(key)) {
+          landedByKey.set(key, {
+            batchId: rec.batchId,
+            landingSha: rec.landingSha,
+            baseMainSha: rec.baseMainSha ?? "",
+            commits: Array.isArray(rec.commits) ? rec.commits : [],
+            osResults: rec.osResults,
+            landedAt: rec.landedAt ?? "",
+          });
+        }
+      }
+    }
+    const mergedLanded = Array.from(landedByKey.values()).sort((a, b) =>
+      (b.landedAt ?? "").localeCompare(a.landedAt ?? ""),
+    );
+
     const queue: QueueSnapshot = rawQueue
       ? {
           initialized: true,
@@ -617,7 +679,7 @@ export class FactoryStore {
           maxBatchSize: rawQueue.maxBatchSize ?? 3,
           batchesRun: rawQueue.batchesRun ?? 0,
           pending: rawQueue.pending ?? [],
-          landed: (rawQueue.landed ?? []).slice().reverse(),
+          landed: mergedLanded,
           rejected: (rawQueue.rejected ?? []).slice().reverse(),
         }
       : {
@@ -626,9 +688,21 @@ export class FactoryStore {
           maxBatchSize: 3,
           batchesRun: 0,
           pending: [],
-          landed: [],
+          landed: mergedLanded,
           rejected: [],
         };
+
+    const mainVerifiedByReceipt = Boolean(
+      mainSha &&
+        mainSha !== "unborn" &&
+        queue.landed.some(
+          (b) =>
+            b.landingSha.startsWith(mainSha) &&
+            b.osResults?.linux?.status === "PASS" &&
+            b.osResults?.macos?.status === "PASS" &&
+            b.osResults?.windows?.status === "PASS",
+        ),
+    );
 
     const pendingTaskIds = new Set(queue.pending.map((i) => i.taskId));
     const landedTaskIds = new Set(queue.landed.flatMap((b) => b.commits.map((c) => c.taskId)));
@@ -733,6 +807,8 @@ export class FactoryStore {
 
       tasks.push({
         taskId: manifest.taskId,
+        title: humanizeTaskSlug(manifest.taskId),
+        summary: extractBriefSummary(dir),
         engine: manifest.engine,
         baseSha: manifest.baseSha.slice(0, 10),
         seats: manifest.seats,
@@ -766,6 +842,7 @@ export class FactoryStore {
           decision: "SHIP" | "DROP";
           reason: string;
           tally: SkillAbSnapshot["tally"];
+          breakdown?: SkillAbTaskResult[];
           decidedAt: string;
         }>(join(dir, "ab-report.json"));
         if (report) {
@@ -776,6 +853,7 @@ export class FactoryStore {
             decision: report.decision,
             reason: report.reason,
             tally: report.tally,
+            breakdown: Array.isArray(report.breakdown) ? report.breakdown : [],
             decidedAt: report.decidedAt,
           });
           continue;
@@ -797,6 +875,7 @@ export class FactoryStore {
               ties: 0,
               candidateGuardrailRegressions: 0,
             },
+            breakdown: [],
             decidedAt: null,
           });
         }
@@ -823,6 +902,7 @@ export class FactoryStore {
       isDemo: Boolean(regEntry?.isDemo),
       branch,
       mainSha,
+      mainVerifiedByReceipt,
       hasPrePushHook,
       hasCustomPrePushHook,
       hasMatrixWorkflow,

@@ -474,6 +474,12 @@ textarea {
   border-color: var(--sig-err-line);
 }
 
+.pf-tag-wrap {
+  white-space: normal;
+  line-height: 1.4;
+  padding: 4px 8px;
+}
+
 .pf-dot {
   width: 6px;
   height: 6px;
@@ -528,6 +534,102 @@ textarea {
 .pf-section-sub {
   font-size: 12px;
   color: var(--fg-muted);
+}
+
+/* ---------- Plain-English Overview Hero & Interactive Metrics ---------- */
+
+.pf-hero-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--sh-subtle);
+}
+
+.pf-hero-status.ok {
+  border-left: 3px solid var(--sig-ok);
+}
+
+.pf-hero-status.warn {
+  border-left: 3px solid var(--sig-warn);
+}
+
+.pf-hero-status.err {
+  border-left: 3px solid var(--sig-err);
+}
+
+.pf-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 200px;
+}
+
+.pf-hero-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.pf-hero-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+}
+
+.pf-metric-btn {
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 4px 6px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  color: inherit;
+  transition: background 120ms var(--ease);
+}
+
+.pf-metric-btn:hover {
+  background: var(--bg-hover);
+}
+
+.pf-metric-sub {
+  font-size: 11px;
+  color: var(--fg-faint);
+}
+
+.pf-clickable-row {
+  width: 100%;
+  background: transparent;
+  border: none;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  transition: background 120ms var(--ease);
+}
+
+.pf-clickable-row:hover {
+  background: var(--bg-hover);
+}
+
+.pf-verdict-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--fg-body);
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  border: 1px solid var(--line);
 }
 
 /* ---------- Plain Breathing KPI Strip (Unboxed) ---------- */
