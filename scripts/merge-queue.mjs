@@ -2,11 +2,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { execSync } from 'node:child_process';
 import {
   appendDecisionRow,
   ensureFactoryDir,
+  isCliEntry,
   parseCliArgs,
   readJson,
   requireFlag,
@@ -195,29 +195,21 @@ function fastForwardMain(repoDir, mainBranch, expectedOldSha, newSha) {
 
 function makeShellRunner(runnerCmd) {
   return ({ sha, worktree, batchId, items }) => {
-    const raw = execFileSync(
-      'sh',
-      [
-        '-c',
-        `${runnerCmd} --sha "$1" --worktree "$2" --batch-id "$3"`,
-        '--',
-        sha,
-        worktree,
-        batchId,
-      ],
-      {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          MQ_BATCH_ID: batchId,
-          MQ_INTEGRATION_SHA: sha,
-          MQ_WORKTREE: worktree,
-          MQ_TASK_IDS: items.map((i) => i.taskId).join(','),
-        },
-        maxBuffer: 16 * 1024 * 1024,
-      }
-    );
-    return JSON.parse(raw);
+    const q = (v) => `"${String(v).replace(/(["\\$`])/g, '\\$1')}"`;
+    const cmdLine = `${runnerCmd} --sha ${q(sha)} --worktree ${q(worktree)} --batch-id ${q(batchId)}`;
+    const raw = execSync(cmdLine, {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        MQ_BATCH_ID: batchId,
+        MQ_INTEGRATION_SHA: sha,
+        MQ_WORKTREE: worktree,
+        MQ_TASK_IDS: items.map((i) => i.taskId).join(','),
+      },
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return JSON.parse(raw.trim());
   };
 }
 
@@ -480,11 +472,7 @@ async function main() {
   throw new Error(`Unknown command: ${command}`);
 }
 
-if (
-  process.argv[1] &&
-  path.basename(process.argv[1]) === 'merge-queue.mjs' &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isCliEntry(import.meta.url, 'merge-queue.mjs')) {
   main().catch((err) => {
     console.error(`ERROR: ${err.message}`);
     process.exit(1);

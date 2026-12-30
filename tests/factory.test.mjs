@@ -32,10 +32,15 @@ function makeTempGitRepo() {
   runGit(dir, ['init', '-b', 'main']);
   runGit(dir, ['config', 'user.email', 'factory-test@example.com']);
   runGit(dir, ['config', 'user.name', 'Factory Test']);
+  runGit(dir, ['config', 'core.autocrlf', 'false']);
   fs.writeFileSync(path.join(dir, 'README.md'), '# Sample Repo\n', 'utf8');
   runGit(dir, ['add', 'README.md']);
   runGit(dir, ['commit', '-m', 'Initial commit']);
   return dir;
+}
+
+function cleanupTemp(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
 }
 
 function produceAdmittedTask(repoDir, taskId, engine, fileName, content) {
@@ -500,26 +505,31 @@ test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab
       { encoding: 'utf8' }
     );
 
-    const runnerScript = path.join(tmpDir, 'os-runner.sh');
+    const runnerScript = path.join(tmpDir, 'os-runner.mjs');
     fs.writeFileSync(
       runnerScript,
       [
-        '#!/usr/bin/env sh',
-        'SHA="$2"',
-        'printf \'{"linux":{"status":"PASS","sha":"%s"},"macos":{"status":"PASS","sha":"%s"},"windows":{"status":"PASS","sha":"%s"}}\' "$SHA" "$SHA" "$SHA"',
+        'const shaIdx = process.argv.indexOf("--sha");',
+        'const sha = shaIdx >= 0 ? process.argv[shaIdx + 1] : process.env.MQ_INTEGRATION_SHA;',
+        'console.log(JSON.stringify({',
+        '  linux: { status: "PASS", sha },',
+        '  macos: { status: "PASS", sha },',
+        '  windows: { status: "PASS", sha },',
+        '}));',
       ].join('\n'),
-      { mode: 0o755 }
+      'utf8'
     );
 
+    const runnerCmd = `"${process.execPath}" "${runnerScript}"`;
     const procOut = JSON.parse(
       execFileSync(
-        'node',
-        [path.join(scriptsDir, 'merge-queue.mjs'), 'process', '--repo', repoDir, '--max-batch', '3', '--runner-cmd', runnerScript],
+        process.execPath,
+        [path.join(scriptsDir, 'merge-queue.mjs'), 'process', '--repo', repoDir, '--max-batch', '3', '--runner-cmd', runnerCmd],
         { encoding: 'utf8' }
       )
     );
     assert.equal(procOut.landed.length, 1);
-    assert.equal(fs.readFileSync(path.join(repoDir, 'cli-proof.txt'), 'utf8'), 'ok\n');
+    assert.equal(fs.readFileSync(path.join(repoDir, 'cli-proof.txt'), 'utf8').trim(), 'ok');
 
     const statusOut = JSON.parse(
       execFileSync('node', [path.join(scriptsDir, 'merge-queue.mjs'), 'status', '--repo', repoDir], { encoding: 'utf8' })
@@ -546,9 +556,22 @@ test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab
   }
 });
 
-test('factory-check confirms plugin manifest, links, and all required pstack skills exist', () => {
+test('factory-check confirms plugin manifest, links, and detects missing pstack skills', () => {
   const check = runFactorySelfCheck();
-  assert.equal(check.ok, true, `Self-check failed: ${check.errors.join('; ')}`);
+  assert.equal(check.pluginOk, true, `Plugin self-check failed: ${check.errors.join('; ')}`);
+  assert.equal(check.ok, true, `Full self-check failed: ${check.errors.join('; ')}`);
   assert.equal(check.checkedFactorySkills, 4);
   assert.ok(check.checkedPstackSkills >= 22);
+
+  // Negative proof: missing pstack skills directory must fail when requirePstack=true
+  const emptyPstack = fs.mkdtempSync(path.join(os.tmpdir(), 'pstack-missing-'));
+  try {
+    const failed = runFactorySelfCheck({ pstackPluginDir: emptyPstack, requirePstack: true });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.pluginOk, true);
+    assert.equal(failed.pstackOk, false);
+    assert.ok(failed.pstackErrors.length >= 22);
+  } finally {
+    cleanupTemp(emptyPstack);
+  }
 });

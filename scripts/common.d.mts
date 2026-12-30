@@ -1,3 +1,4 @@
+export function isCliEntry(metaUrl: string, expectedBasename: string): boolean;
 export function runGit(repoDir: string, args: string[], options?: Record<string, unknown>): string;
 export function writeJsonAtomic(filePath: string, data: unknown): void;
 export function readJson<T = unknown>(filePath: string): T;

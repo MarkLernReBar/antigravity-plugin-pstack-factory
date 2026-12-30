@@ -46,7 +46,8 @@ jobs:
           ref: ${{ inputs.commit_sha || github.sha }}
           fetch-depth: 0
 
-      - name: Assert exact commit SHA
+      - name: Assert exact commit SHA and sanitize batch ID
+        id: meta
         shell: bash
         run: |
           EXPECTED="${{ inputs.commit_sha || github.sha }}"
@@ -55,6 +56,11 @@ jobs:
             echo "SHA mismatch: expected $EXPECTED, got $ACTUAL" >&2
             exit 1
           fi
+          RAW_BATCH="${{ inputs.batch_id || github.ref_name }}"
+          SAFE_BATCH="${RAW_BATCH//\//-}"
+          echo "sha=$ACTUAL" >> "$GITHUB_OUTPUT"
+          echo "batch_id=$RAW_BATCH" >> "$GITHUB_OUTPUT"
+          echo "safe_batch=$SAFE_BATCH" >> "$GITHUB_OUTPUT"
           echo "Verified exact commit SHA: $ACTUAL on ${{ matrix.platform }}"
 
       - name: Run repository verification command
@@ -74,9 +80,9 @@ jobs:
           fi
           cat > ".mq-verdict/${{ matrix.platform }}.json" <<EOF
           {
-            "batchId": "${{ inputs.batch_id || github.ref_name }}",
+            "batchId": "${{ steps.meta.outputs.batch_id }}",
             "platform": "${{ matrix.platform }}",
-            "sha": "$(git rev-parse HEAD)",
+            "sha": "${{ steps.meta.outputs.sha }}",
             "status": "$STATUS",
             "exitCode": $EXIT_CODE
           }
@@ -87,6 +93,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mq-verdict-${{ inputs.batch_id || github.ref_name }}-${{ matrix.platform }}
+          name: mq-verdict-${{ steps.meta.outputs.safe_batch }}-${{ matrix.platform }}
           path: .mq-verdict/${{ matrix.platform }}.json
           retention-days: 7
+
+      - name: Enforce verification result
+        if: steps.verify.outputs.exit_code != '0'
+        shell: bash
+        run: exit "${{ steps.verify.outputs.exit_code }}"

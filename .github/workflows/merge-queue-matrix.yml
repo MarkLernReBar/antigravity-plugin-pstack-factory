@@ -1,0 +1,114 @@
+name: pstack Factory Merge Queue Matrix
+
+on:
+  push:
+    branches:
+      - main
+      - 'mq/batch-*'
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Exact integration commit SHA to verify across Linux, macOS, and Windows'
+        required: false
+        default: ''
+        type: string
+      batch_id:
+        description: 'Merge queue batch identifier'
+        required: false
+        default: ''
+        type: string
+      test_command:
+        description: 'Repository test command to execute on each OS'
+        required: false
+        default: 'npm ci && npm run typecheck && npm test && node scripts/factory-check.mjs --plugin-only'
+        type: string
+
+concurrency:
+  group: mq-${{ inputs.batch_id || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify-os:
+    name: Verify (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    env:
+      PSTACK_FACTORY_SKIP_PSTACK_CHECK: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+          - platform: macos
+            runner: macos-latest
+          - platform: windows
+            runner: windows-latest
+
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Assert exact commit SHA and sanitize batch ID
+        id: meta
+        shell: bash
+        run: |
+          EXPECTED="${{ inputs.commit_sha || github.sha }}"
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "SHA mismatch: expected $EXPECTED, got $ACTUAL" >&2
+            exit 1
+          fi
+          RAW_BATCH="${{ inputs.batch_id || github.ref_name }}"
+          SAFE_BATCH="${RAW_BATCH//\//-}"
+          echo "sha=$ACTUAL" >> "$GITHUB_OUTPUT"
+          echo "batch_id=$RAW_BATCH" >> "$GITHUB_OUTPUT"
+          echo "safe_batch=$SAFE_BATCH" >> "$GITHUB_OUTPUT"
+          echo "Verified exact commit SHA: $ACTUAL on ${{ matrix.platform }}"
+
+      - name: Run repository verification command
+        id: verify
+        shell: bash
+        continue-on-error: true
+        run: |
+          set +e
+          CMD="${{ inputs.test_command || 'npm ci && npm run typecheck && npm test && node scripts/factory-check.mjs --plugin-only' }}"
+          eval "$CMD"
+          EXIT_CODE=$?
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          mkdir -p .mq-verdict
+          STATUS="FAIL"
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            STATUS="PASS"
+          fi
+          cat > ".mq-verdict/${{ matrix.platform }}.json" <<EOF
+          {
+            "batchId": "${{ steps.meta.outputs.batch_id }}",
+            "platform": "${{ matrix.platform }}",
+            "sha": "${{ steps.meta.outputs.sha }}",
+            "status": "$STATUS",
+            "exitCode": $EXIT_CODE
+          }
+          EOF
+          exit "$EXIT_CODE"
+
+      - name: Upload OS verdict receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mq-verdict-${{ steps.meta.outputs.safe_batch }}-${{ matrix.platform }}
+          path: .mq-verdict/${{ matrix.platform }}.json
+          retention-days: 7
+
+      - name: Enforce verification result
+        if: steps.verify.outputs.exit_code != '0'
+        shell: bash
+        run: exit "${{ steps.verify.outputs.exit_code }}"

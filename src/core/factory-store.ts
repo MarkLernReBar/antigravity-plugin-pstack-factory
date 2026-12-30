@@ -158,7 +158,9 @@ export class FactoryStore {
     this.dataDir = resolve(opts.dataDir);
     this.pluginRoot = opts.pluginRoot ? resolve(opts.pluginRoot) : resolvePluginRoot();
     this.pstackDir =
-      opts.pstackDir ?? join(homedir(), ".gemini", "config", "plugins", "pstack");
+      opts.pstackDir ??
+      process.env.PSTACK_PLUGIN_DIR ??
+      join(homedir(), ".gemini", "config", "plugins", "pstack");
     this.registryPath = join(this.dataDir, "registry.json");
     mkdirSync(this.dataDir, { recursive: true });
   }
@@ -550,6 +552,7 @@ export class FactoryStore {
     runGit(demoDir, ["init", "-b", "main"]);
     runGit(demoDir, ["config", "user.email", "factory-demo@local"]);
     runGit(demoDir, ["config", "user.name", "pstack Factory Demo"]);
+    runGit(demoDir, ["config", "core.autocrlf", "false"]);
 
     mkdirSync(join(demoDir, "docs"), { recursive: true });
     writeFileSync(

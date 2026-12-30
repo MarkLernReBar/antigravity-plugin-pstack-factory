@@ -2,7 +2,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { isCliEntry } from './common.mjs';
 
 const ALLOWED_MANIFEST_KEYS = new Set([
   'name',
@@ -51,7 +52,8 @@ const REQUIRED_FACTORY_SKILLS = [
 
 export function runFactorySelfCheck({
   factoryPluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
-  pstackPluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'pstack'),
+  pstackPluginDir = process.env.PSTACK_PLUGIN_DIR || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'pstack'),
+  requirePstack = process.env.PSTACK_FACTORY_SKIP_PSTACK_CHECK !== '1',
 } = {}) {
   const errors = [];
 
@@ -101,11 +103,15 @@ export function runFactorySelfCheck({
     }
   }
 
+  const pstackErrors = [];
   for (const skill of REQUIRED_PSTACK_SKILLS) {
     const skillPath = path.join(pstackPluginDir, 'skills', skill, 'SKILL.md');
     if (!fs.existsSync(skillPath)) {
-      errors.push(`Missing required pstack dependency skill: ${skillPath}`);
+      pstackErrors.push(`Missing required pstack dependency skill: ${skillPath}`);
     }
+  }
+  if (requirePstack) {
+    errors.push(...pstackErrors);
   }
 
   const requiredFiles = [
@@ -126,20 +132,20 @@ export function runFactorySelfCheck({
 
   return {
     ok: errors.length === 0,
+    pluginOk: errors.length === (requirePstack ? pstackErrors.length : 0),
+    pstackOk: pstackErrors.length === 0,
     factoryPluginDir,
     pstackPluginDir,
     checkedFactorySkills: REQUIRED_FACTORY_SKILLS.length,
     checkedPstackSkills: REQUIRED_PSTACK_SKILLS.length,
     errors,
+    pstackErrors,
   };
 }
 
-if (
-  process.argv[1] &&
-  path.basename(process.argv[1]) === 'factory-check.mjs' &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
-  const result = runFactorySelfCheck();
+if (isCliEntry(import.meta.url, 'factory-check.mjs')) {
+  const skipPstack = process.argv.includes('--plugin-only');
+  const result = runFactorySelfCheck({ requirePstack: !skipPstack && process.env.PSTACK_FACTORY_SKIP_PSTACK_CHECK !== '1' });
   console.log(JSON.stringify(result, null, 2));
   if (!result.ok) {
     process.exit(1);

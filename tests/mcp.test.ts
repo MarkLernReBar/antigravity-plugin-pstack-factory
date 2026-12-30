@@ -90,6 +90,6 @@ test("MCP App server exposes UI resource, aux_pane/global entrypoints, and runs 
   } finally {
     await client.close();
     await server.close();
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

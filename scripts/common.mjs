@@ -2,6 +2,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+export function isCliEntry(metaUrl, expectedBasename) {
+  if (!process.argv[1]) return false;
+  if (path.basename(process.argv[1]) !== expectedBasename) return false;
+  try {
+    const a = fs.realpathSync(path.resolve(process.argv[1]));
+    const b = fs.realpathSync(fileURLToPath(metaUrl));
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  } catch {
+    const a = path.resolve(process.argv[1]);
+    const b = path.resolve(fileURLToPath(metaUrl));
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  }
+}
 
 export function parseCliArgs(argv) {
   const positionals = [];

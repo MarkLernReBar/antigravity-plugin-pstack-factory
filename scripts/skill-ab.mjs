@@ -2,9 +2,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import {
   appendDecisionRow,
+  isCliEntry,
   parseCliArgs,
   readJson,
   requireFlag,
@@ -376,11 +376,7 @@ function main() {
   throw new Error(`Unknown command: ${command}`);
 }
 
-if (
-  process.argv[1] &&
-  path.basename(process.argv[1]) === 'skill-ab.mjs' &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isCliEntry(import.meta.url, 'skill-ab.mjs')) {
   try {
     main();
   } catch (err) {
