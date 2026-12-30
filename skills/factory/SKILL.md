@@ -22,8 +22,8 @@ Run three parallel workstreams against one repository while enforcing quality in
 
 Stay closely in the loop during bootstrap until principles, goals, and mechanical gates hold under replay.
 
-1. Read and run `pstack`'s [`design-principles`](../../../pstack/skills/design-principles/SKILL.md) to create `docs/design-principles.md` with 6 to 10 `DP-<n>` cards and 3 to 5 reference cases.
-2. Read and run `pstack`'s [`project-goals`](../../../pstack/skills/project-goals/SKILL.md) to create `docs/project-goals.md` with overall and per-subsystem metrics, baselines, targets, guardrails, and kill criteria.
+1. Read and run `pstack`'s `design-principles` (`~/.gemini/config/plugins/pstack/skills/design-principles/SKILL.md`) to create `docs/design-principles.md` with 6 to 10 `DP-<n>` cards and 3 to 5 reference cases.
+2. Read and run `pstack`'s `project-goals` (`~/.gemini/config/plugins/pstack/skills/project-goals/SKILL.md`) to create `docs/project-goals.md` with overall and per-subsystem metrics, baselines, targets, guardrails, and kill criteria.
 3. Ask the human to confirm both files and commit them.
 4. Install the merge-queue mechanics from this plugin:
    - Copy `../../templates/merge-queue-matrix.yml` to `.github/workflows/merge-queue-matrix.yml` and set `test_command` to the repository's real test command.
@@ -32,8 +32,8 @@ Stay closely in the loop during bootstrap until principles, goals, and mechanica
      ```bash
      node ~/.gemini/config/plugins/pstack-factory/scripts/merge-queue.mjs init --repo .
      ```
-5. Start the append-only decision trail per `pstack`'s [`show-me-your-work`](../../../pstack/skills/show-me-your-work/SKILL.md) at `.pstack-factory/decisions.tsv`.
-6. Check `~/.gemini/config/pstack-models.md`. If missing, run `pstack`'s [`setup-pstack`](../../../pstack/skills/setup-pstack/SKILL.md).
+5. Start the append-only decision trail per `pstack`'s `show-me-your-work` (`~/.gemini/config/plugins/pstack/skills/show-me-your-work/SKILL.md`) at `.pstack-factory/decisions.tsv`.
+6. Check `~/.gemini/config/pstack-models.md`. If missing, run `pstack`'s `setup-pstack` (`~/.gemini/config/plugins/pstack/skills/setup-pstack/SKILL.md`).
 
 ## Phase 1: Run the three parallel engines
 
@@ -42,11 +42,11 @@ Before spawning subagents, check the user's Subagent Runtime Policy. Ask whether
 ### 1. Coordinator (strategy, triage, audits)
 
 - Triage incoming asks against `docs/design-principles.md` (`design-principles`) and `docs/project-goals.md` (`project-goals`).
-- For any new dependency, uncertain architecture, or unproven performance claim, run `pstack`'s [`empirical-research`](../../../pstack/skills/empirical-research/SKILL.md) first. Queue only items that earn a `Proceed` brief.
+- For any new dependency, uncertain architecture, or unproven performance claim, run `pstack`'s `empirical-research` (`~/.gemini/config/plugins/pstack/skills/empirical-research/SKILL.md`) first. Queue only items that earn a `Proceed` brief.
 - Audit merged batches and recurring defects:
-  - If an agent repeated a mechanical mistake, run `pstack`'s [`correct`](../../../pstack/skills/correct/SKILL.md) to encode the rule in architecture, types, lints, or tests. Never patch a mechanical rule with skill prose.
-  - If a human overrode a judgment call, record the override in `docs/design-principles.md` (`design-principles`) or propose a skill edit via `pstack`'s [`reflect`](../../../pstack/skills/reflect/SKILL.md) and route it to [`factory-skill-ab`](../factory-skill-ab/SKILL.md).
-- Keep the operator updated using `pstack`'s [`ketchup`](../../../pstack/skills/ketchup/SKILL.md).
+  - If an agent repeated a mechanical mistake, run `pstack`'s `correct` (`~/.gemini/config/plugins/pstack/skills/correct/SKILL.md`) to encode the rule in architecture, types, lints, or tests. Never patch a mechanical rule with skill prose.
+  - If a human overrode a judgment call, record the override in `docs/design-principles.md` (`design-principles`) or propose a skill edit via `pstack`'s `reflect` (`~/.gemini/config/plugins/pstack/skills/reflect/SKILL.md`) and route it to [`factory-skill-ab`](../factory-skill-ab/SKILL.md).
+- Keep the operator updated using `pstack`'s `ketchup` (`~/.gemini/config/plugins/pstack/skills/ketchup/SKILL.md`).
 
 ### 2. Feature Engine (builds and fixes)
 
@@ -59,8 +59,8 @@ Before spawning subagents, check the user's Subagent Runtime Policy. Ask whether
 ### 3. Performance Engine (makes it fast)
 
 - Pull active optimization goals from `docs/project-goals.md` (`project-goals`).
-- Ground hypotheses with `pstack`'s [`empirical-research`](../../../pstack/skills/empirical-research/SKILL.md), `poteto-mode/playbooks/perf-issue.md`, or `poteto-mode/playbooks/hillclimb.md`.
-- Vet every baseline and candidate number with `pstack`'s [`benchmark-checklist`](../../../pstack/skills/benchmark-checklist/SKILL.md) (limiter, tuning, limits, errors, repeatability, relevance, and proof the work ran). Reject unmeasured or noisy speedups.
+- Ground hypotheses with `pstack`'s `empirical-research` (`~/.gemini/config/plugins/pstack/skills/empirical-research/SKILL.md`), `poteto-mode/playbooks/perf-issue.md`, or `poteto-mode/playbooks/hillclimb.md`.
+- Vet every baseline and candidate number with `pstack`'s `benchmark-checklist` (`~/.gemini/config/plugins/pstack/skills/benchmark-checklist/SKILL.md`) (limiter, tuning, limits, errors, repeatability, relevance, and proof the work ran). Reject unmeasured or noisy speedups.
 - Route winning optimizations through [`factory-task`](../factory-task/SKILL.md) so two independent reviewers verify correctness and guardrails, then submit to [`factory-merge-queue`](../factory-merge-queue/SKILL.md).
 
 ## Autonomy ramp and stop rules

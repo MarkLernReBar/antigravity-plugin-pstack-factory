@@ -224,7 +224,20 @@ textarea {
 .pf-tab-list {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 16px;
+}
+
+@media (max-width: 540px) {
+  .pf-tabs {
+    padding: 0 12px;
+  }
+  .pf-tab-list {
+    gap: 10px;
+  }
+  .pf-tab {
+    font-size: 11.5px;
+    gap: 4px;
+  }
 }
 
 .pf-tab {
@@ -661,9 +674,62 @@ textarea {
   flex-wrap: wrap;
 }
 
+/* Responsive schematic switch */
+.pf-schematic-compact {
+  display: none;
+  padding: 10px 12px;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pf-compact-stage {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  cursor: pointer;
+  color: var(--fg);
+  transition: border-color 120ms var(--ease);
+}
+
+.pf-compact-stage:hover {
+  border-color: var(--fg);
+}
+
+.pf-compact-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pf-compact-arrow {
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-faint);
+  line-height: 1;
+}
+
+@media (max-width: 620px) {
+  .pf-schematic-wide {
+    display: none !important;
+  }
+  .pf-schematic-compact {
+    display: flex;
+  }
+}
+
+/* ---------- Task 2x2 Matrix (Wall between Builder A & Builder B) ---------- */
+
 .pf-wall-grid {
   display: grid;
-  grid-template-columns: 1fr 28px 1fr;
+  grid-template-columns: 1fr auto 1fr;
   gap: 10px;
   align-items: stretch;
 }
@@ -680,25 +746,32 @@ textarea {
 
 .pf-seat-line {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
+  flex-wrap: wrap;
 }
 
-.pf-wall-bar {
+.pf-seat-role {
+  color: var(--fg-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pf-wall-divider {
   display: flex;
   align-items: center;
   justify-content: center;
-  writing-mode: vertical-rl;
-  transform: rotate(180deg);
+  gap: 8px;
+  height: 16px;
+  border-radius: 3px;
+  border: 1px dashed var(--line-strong);
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 9px;
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--fg-faint);
-  border-radius: 4px;
-  border: 1px dashed var(--line-strong);
   background: repeating-linear-gradient(
     -45deg,
     transparent,
@@ -706,6 +779,51 @@ textarea {
     var(--line) 4px,
     var(--line) 5px
   );
+}
+
+.pf-cross-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 2px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+
+.pf-arrow-v {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .pf-wall-grid {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .pf-cross-arrow {
+    padding: 0;
+    font-size: 10px;
+  }
+  .pf-arrow-h {
+    display: none;
+  }
+  .pf-arrow-v {
+    display: inline;
+  }
+}
+
+.pf-empty-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  box-shadow: var(--sh-subtle);
 }
 
 /* ---------- 3-Slot Merge Batch Tray ---------- */

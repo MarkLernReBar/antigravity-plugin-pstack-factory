@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { runGit, writeJsonAtomic } from '../scripts/common.mjs';
 import {
   adjudicateTask,
@@ -382,6 +384,165 @@ test('merge-queue blocks fast-forward when tracked working tree has uncommitted 
     );
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('merge-queue splits a cherry-pick-conflicting batch of 3, evicts only the conflict, and lands the other 2', async () => {
+  const repoDir = makeTempGitRepo();
+  try {
+    initQueue({ repoDir });
+    const t1 = produceAdmittedTask(repoDir, 'clean-1', 'feature', 'clean1.txt', 'v1\n');
+    const t2 = produceAdmittedTask(repoDir, 'conflict-readme', 'feature', 'README.md', '# Conflicting edit\n');
+    const t3 = produceAdmittedTask(repoDir, 'clean-2', 'coordinator', 'clean2.txt', 'v2\n');
+
+    // Advance main on README.md so t2 conflicts on cherry-pick while t1 and t3 remain clean
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# Main moved ahead\n', 'utf8');
+    runGit(repoDir, ['add', 'README.md']);
+    runGit(repoDir, ['commit', '-m', 'Advance main README']);
+
+    enqueueCommit({ repoDir, admissionPath: t1.admissionPath });
+    enqueueCommit({ repoDir, admissionPath: t2.admissionPath });
+    enqueueCommit({ repoDir, admissionPath: t3.admissionPath });
+
+    const passAllRunner = async ({ sha }) => ({
+      linux: { status: 'PASS', sha, exitCode: 0 },
+      macos: { status: 'PASS', sha, exitCode: 0 },
+      windows: { status: 'PASS', sha, exitCode: 0 },
+    });
+
+    const result = await processNextBatch({ repoDir, maxBatch: 3, runner: passAllRunner });
+    const landedIds = result.landed.flatMap((b) => b.commits.map((c) => c.taskId));
+    assert.deepEqual(landedIds, ['clean-1', 'clean-2']);
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0].taskId, 'conflict-readme');
+    assert.equal(result.rejected[0].reason, 'cherry-pick-conflict');
+    assert.equal(fs.existsSync(path.join(repoDir, 'clean1.txt')), true);
+    assert.equal(fs.existsSync(path.join(repoDir, 'clean2.txt')), true);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'README.md'), 'utf8'), '# Main moved ahead\n');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI subprocesses run task-pipeline, merge-queue --runner-cmd, and skill-ab end to end', () => {
+  const scriptsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
+  const repoDir = makeTempGitRepo();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pstack-factory-cli-'));
+  try {
+    const briefFile = path.join(tmpDir, 'brief.md');
+    fs.writeFileSync(briefFile, 'Add cli-proof.txt with value ok.\n', 'utf8');
+
+    const initOut = JSON.parse(
+      execFileSync(
+        'node',
+        [
+          path.join(scriptsDir, 'task-pipeline.mjs'),
+          'init',
+          '--repo', repoDir,
+          '--task-id', 'cli-e2e',
+          '--engine', 'feature',
+          '--builder-a', 'm1',
+          '--builder-b', 'm2',
+          '--reviewer-1', 'm3',
+          '--reviewer-2', 'm4',
+          '--brief-file', briefFile,
+        ],
+        { encoding: 'utf8' }
+      )
+    );
+
+    fs.writeFileSync(path.join(initOut.wall.alphaWorktree, 'cli-proof.txt'), 'ok\n', 'utf8');
+    runGit(initOut.wall.alphaWorktree, ['add', 'cli-proof.txt']);
+    runGit(initOut.wall.alphaWorktree, ['commit', '-m', 'cli builder A']);
+
+    execFileSync(
+      'node',
+      [path.join(scriptsDir, 'task-pipeline.mjs'), 'packet', '--repo', repoDir, '--task-id', 'cli-e2e'],
+      { encoding: 'utf8' }
+    );
+
+    const taskDir = path.join(repoDir, '.pstack-factory', 'tasks', 'cli-e2e');
+    for (const [idx, seat, model] of [
+      [1, 'reviewer1', 'm3'],
+      [2, 'reviewer2', 'm4'],
+    ]) {
+      writeJsonAtomic(path.join(taskDir, `verdict-reviewer-${idx}.json`), {
+        reviewerSeat: seat,
+        model,
+        submissions: {
+          'submission-1': { status: 'PASS', score: 9, commandsRun: ['test -f cli-proof.txt'], blockingFindings: [] },
+        },
+        preferred: 'submission-1',
+      });
+    }
+
+    const adjOut = JSON.parse(
+      execFileSync(
+        'node',
+        [path.join(scriptsDir, 'task-pipeline.mjs'), 'adjudicate', '--repo', repoDir, '--task-id', 'cli-e2e'],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(adjOut.status, 'ADMITTED');
+
+    const verifyOut = JSON.parse(
+      execFileSync(
+        'node',
+        [path.join(scriptsDir, 'task-pipeline.mjs'), 'verify-ticket', '--repo', repoDir, '--admission', adjOut.admissionPath],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(verifyOut.valid, true);
+
+    execFileSync(
+      'node',
+      [path.join(scriptsDir, 'merge-queue.mjs'), 'enqueue', '--repo', repoDir, '--admission', adjOut.admissionPath],
+      { encoding: 'utf8' }
+    );
+
+    const runnerScript = path.join(tmpDir, 'os-runner.sh');
+    fs.writeFileSync(
+      runnerScript,
+      [
+        '#!/usr/bin/env sh',
+        'SHA="$2"',
+        'printf \'{"linux":{"status":"PASS","sha":"%s"},"macos":{"status":"PASS","sha":"%s"},"windows":{"status":"PASS","sha":"%s"}}\' "$SHA" "$SHA" "$SHA"',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    const procOut = JSON.parse(
+      execFileSync(
+        'node',
+        [path.join(scriptsDir, 'merge-queue.mjs'), 'process', '--repo', repoDir, '--max-batch', '3', '--runner-cmd', runnerScript],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(procOut.landed.length, 1);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'cli-proof.txt'), 'utf8'), 'ok\n');
+
+    const statusOut = JSON.parse(
+      execFileSync('node', [path.join(scriptsDir, 'merge-queue.mjs'), 'status', '--repo', repoDir], { encoding: 'utf8' })
+    );
+    assert.equal(statusOut.pendingCount, 0);
+    assert.equal(statusOut.landedBatches, 1);
+
+    // skill-ab CLI lint-edit check
+    const baseSkill = path.join(tmpDir, 'base.md');
+    const candSkill = path.join(tmpDir, 'cand.md');
+    fs.writeFileSync(baseSkill, '---\nname: dp\ndescription: v1\n---\nRule 1\n', 'utf8');
+    fs.writeFileSync(candSkill, '---\nname: dp\ndescription: v2\n---\nRule 1\nRule 2\n', 'utf8');
+    const lintOut = JSON.parse(
+      execFileSync(
+        'node',
+        [path.join(scriptsDir, 'skill-ab.mjs'), 'lint-edit', '--baseline', baseSkill, '--candidate', candSkill],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(lintOut.ok, true);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

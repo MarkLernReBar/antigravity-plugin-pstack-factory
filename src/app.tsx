@@ -452,31 +452,32 @@ function PstackFactoryApp() {
 
           {tab === "pipeline" && (
             <>
+              {!activeRepo && (
+                <div className="pf-empty-bar">
+                  <div>
+                    <div style={{ fontWeight: 600 }}>No repository attached yet</div>
+                    <div className="pf-muted" style={{ fontSize: 12 }}>
+                      Load a live git sandbox to test 2x2 review, 3-OS bisection, and blind skill A/B runs, or attach a repo.
+                    </div>
+                  </div>
+                  <div className="pf-controls">
+                    <button className="pf-btn sm primary" disabled={busy} onClick={handleCreateDemo}>
+                      Load Live Sandbox
+                    </button>
+                    <button className="pf-btn sm" onClick={() => setAddRepoOpen(true)}>
+                      Attach Repository
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <PipelineDiagram
                 repo={activeRepo}
                 pstackHealth={pstackHealth}
                 onSelectTab={setTab}
               />
 
-              {!activeRepo ? (
-                <div className="pf-empty">
-                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                    No repository attached yet
-                  </div>
-                  <div className="pf-muted" style={{ maxWidth: 460 }}>
-                    Attach a local git repo or load a live sandbox to watch the blind 2x2 gate,
-                    cross-OS merge-queue bisection, and blind skill A/B verdicts operate on real commits.
-                  </div>
-                  <div className="pf-controls" style={{ paddingTop: 4 }}>
-                    <button className="pf-btn primary" disabled={busy} onClick={handleCreateDemo}>
-                      Load Live Sandbox
-                    </button>
-                    <button className="pf-btn" onClick={() => setAddRepoOpen(true)}>
-                      Attach Repository
-                    </button>
-                  </div>
-                </div>
-              ) : (
+              {activeRepo && (
                 <>
                   <div className="pf-metrics">
                     <div className="pf-metric">
@@ -512,7 +513,9 @@ function PstackFactoryApp() {
                       <div className="pf-engine-rail" style={{ background: "var(--ws-coord)" }} />
                       <div className="pf-row">
                         <span style={{ fontWeight: 600 }}>Coordinator</span>
-                        <span className="pf-mono pf-muted">{activeRepo.counts.coordinatorTasks} tasks</span>
+                        <span className="pf-mono pf-muted">
+                          {activeRepo.counts.coordinatorTasks === 1 ? "1 task" : `${activeRepo.counts.coordinatorTasks} tasks`}
+                        </span>
                       </div>
                       <div className="pf-muted">
                         Strategy, triage, audits, and empirical spikes grounded in principles and goals.
@@ -536,7 +539,9 @@ function PstackFactoryApp() {
                       <div className="pf-engine-rail" style={{ background: "var(--ws-feature)" }} />
                       <div className="pf-row">
                         <span style={{ fontWeight: 600 }}>Feature Engine</span>
-                        <span className="pf-mono pf-muted">{activeRepo.counts.featureTasks} tasks</span>
+                        <span className="pf-mono pf-muted">
+                          {activeRepo.counts.featureTasks === 1 ? "1 task" : `${activeRepo.counts.featureTasks} tasks`}
+                        </span>
                       </div>
                       <div className="pf-muted">
                         Builds and fixes routed through two blind builders and two independent reviewers.
@@ -552,7 +557,9 @@ function PstackFactoryApp() {
                       <div className="pf-engine-rail" style={{ background: "var(--ws-perf)" }} />
                       <div className="pf-row">
                         <span style={{ fontWeight: 600 }}>Performance Engine</span>
-                        <span className="pf-mono pf-muted">{activeRepo.counts.performanceTasks} tasks</span>
+                        <span className="pf-mono pf-muted">
+                          {activeRepo.counts.performanceTasks === 1 ? "1 task" : `${activeRepo.counts.performanceTasks} tasks`}
+                        </span>
                       </div>
                       <div className="pf-muted">
                         Measured speedups vetted with benchmark-checklist and hillclimb harnesses.

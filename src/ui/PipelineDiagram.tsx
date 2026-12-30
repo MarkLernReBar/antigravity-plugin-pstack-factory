@@ -35,12 +35,12 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
 
   const osState = (platform: "linux" | "macos" | "windows") => {
     if (latestRejected?.failedPlatforms.some((f) => f.platform === platform)) {
-      return { text: "EVICTED", fill: "var(--sig-err)" };
+      return { text: "EVICT", cls: "err", fill: "var(--sig-err)" };
     }
     if (latestBatch?.osResults?.[platform]?.status === "PASS") {
-      return { text: "PASS", fill: "var(--sig-ok)" };
+      return { text: "PASS", cls: "ok", fill: "var(--sig-ok)" };
     }
-    return { text: "IDLE", fill: "var(--fg-faint)" };
+    return { text: "IDLE", cls: "", fill: "var(--fg-faint)" };
   };
 
   const linuxS = osState("linux");
@@ -50,39 +50,39 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
   const inspectorCopy: Record<NodeFocus, { title: string; detail: string; tab: FactoryTab; cta: string }> = {
     engines: {
       title: "Parallel Workstreams",
-      detail: `Coordinator (${coordCount}), Feature (${featCount}), and Performance (${perfCount}) run independently and converge into one queue.`,
+      detail: `Coordinator (${coordCount}), Feature (${featCount}), and Performance (${perfCount}) feed one queue.`,
       tab: "tasks",
       cta: "Inspect Tasks",
     },
     "task-gate": {
       title: "Blind 2x2 Gate",
-      detail: "Builder A and Builder B work behind a wall in isolated worktrees. Reviewer 1 and Reviewer 2 score both using 4 distinct models.",
+      detail: "Builder A and Builder B work behind a wall. Reviewer 1 and Reviewer 2 score both across 4 models.",
       tab: "tasks",
       cta: "Open 2x2 Gate",
     },
     "merge-queue": {
       title: "Merge Queue (No PRs)",
-      detail: `Only way into main. Batches of 3 or fewer (${pendingCount}/3 pending, ${evictedCount} bisected out, ${landedCount} landed).`,
+      detail: `Only way into main. Batches of 3 or fewer (${pendingCount}/3 pending, ${evictedCount} evicted, ${landedCount} landed).`,
       tab: "queue",
       cta: "Open Queue",
     },
     "cross-os": {
       title: "Cross-OS Matrix & Bisection",
-      detail: `Exact integration SHA verified on Linux (${linuxS.text}), macOS (${macosS.text}), and Windows (${winS.text}). Failing batches split in half.`,
+      detail: `Same SHA verified on Linux (${linuxS.text}), macOS (${macosS.text}), and Windows (${winS.text}). Failures split in half.`,
       tab: "queue",
       cta: "View OS Receipts",
     },
     main: {
       title: `Protected main (${mainSha})`,
       detail: repo?.hasPrePushHook
-        ? "Direct pushes blocked by pre-push hook; fast-forward requires a verified 3-OS landing receipt."
+        ? "Direct pushes blocked by pre-push hook; fast-forward requires a verified 3-OS receipt."
         : "Install the pre-push hook in Merge Queue to enforce receipt-only landings.",
       tab: "queue",
       cta: "Check Guardrails",
     },
     "skills-ab": {
       title: "Judgment in Skills · Mechanics in Code",
-      detail: `${dpCount} DP cards, ${goalCount} project goals, ${pstackHealth.checkedPstackSkills} pstack skills verified. Blind A/B verdicts: ${shippedSkills} shipped, ${droppedSkills} dropped.`,
+      detail: `${dpCount} DP cards, ${goalCount} goals, ${pstackHealth.checkedPstackSkills} pstack skills verified. A/B verdicts: ${shippedSkills} shipped, ${droppedSkills} dropped.`,
       tab: "skills",
       cta: "Open Skills & A/B",
     },
@@ -96,17 +96,18 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
     <div className="pf-stage">
       <div className="pf-stage-bar">
         <span className="pf-mono" style={{ letterSpacing: "0.02em" }}>
-          SCHEMATIC · PARALLEL FACTORY TOPOLOGY
+          SCHEMATIC · TOPOLOGY
         </span>
         <span className="pf-mono">
-          {repo ? `${repo.name} · ${repo.branch}@${mainSha}` : "BLUEPRINT · NO REPO ATTACHED"}
+          {repo ? `${repo.name} · ${repo.branch}@${mainSha}` : "BLUEPRINT · NO REPO"}
         </span>
       </div>
 
-      <div className="pf-stage-canvas">
+      {/* Wide viewport: crisp horizontal Swiss drafting-table SVG */}
+      <div className="pf-stage-canvas pf-schematic-wide">
         <svg
           className="pf-diagram-svg"
-          viewBox="0 0 1060 510"
+          viewBox="0 0 1060 532"
           role="img"
           aria-label="pstack Factory schematic"
         >
@@ -117,6 +118,9 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
             <marker id="pf-head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
               <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--fg-muted)" />
             </marker>
+            <marker id="pf-head-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--sig-ok)" />
+            </marker>
             <marker id="pf-head-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
               <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--sig-err)" />
             </marker>
@@ -126,8 +130,8 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           {[
             [12, 12],
             [1048, 12],
-            [12, 498],
-            [1048, 498],
+            [12, 520],
+            [1048, 520],
           ].map(([cx, cy], idx) => (
             <g key={idx} stroke="var(--line-strong)" strokeWidth="1">
               <line x1={cx! - 5} y1={cy} x2={cx! + 5} y2={cy} />
@@ -141,11 +145,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </text>
 
           {/* Coordinator */}
-          <g
-            className="pf-node"
-            onMouseEnter={() => setFocus("engines")}
-            onClick={() => onSelectTab("skills")}
-          >
+          <g className="pf-node" onMouseEnter={() => setFocus("engines")} onClick={() => onSelectTab("skills")}>
             <rect className="pf-node-box" x="26" y="42" width="214" height="46" rx="7" fill="var(--bg-surface)" stroke={focus === "engines" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <rect x="26" y="49" width="3" height="32" rx="1.5" fill="var(--ws-coord)" />
             <text x="40" y="61" fontSize="12.5" fontWeight="600" fill="var(--fg)">Coordinator</text>
@@ -154,11 +154,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </g>
 
           {/* Feature Engine */}
-          <g
-            className="pf-node"
-            onMouseEnter={() => setFocus("engines")}
-            onClick={() => onSelectTab("tasks")}
-          >
+          <g className="pf-node" onMouseEnter={() => setFocus("engines")} onClick={() => onSelectTab("tasks")}>
             <rect className="pf-node-box" x="26" y="98" width="214" height="46" rx="7" fill="var(--bg-surface)" stroke={focus === "engines" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <rect x="26" y="105" width="3" height="32" rx="1.5" fill="var(--ws-feature)" />
             <text x="40" y="117" fontSize="12.5" fontWeight="600" fill="var(--fg)">Feature Engine</text>
@@ -167,11 +163,7 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </g>
 
           {/* Performance Engine */}
-          <g
-            className="pf-node"
-            onMouseEnter={() => setFocus("engines")}
-            onClick={() => onSelectTab("tasks")}
-          >
+          <g className="pf-node" onMouseEnter={() => setFocus("engines")} onClick={() => onSelectTab("tasks")}>
             <rect className="pf-node-box" x="26" y="154" width="214" height="46" rx="7" fill="var(--bg-surface)" stroke={focus === "engines" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
             <rect x="26" y="161" width="3" height="32" rx="1.5" fill="var(--ws-perf)" />
             <text x="40" y="173" fontSize="12.5" fontWeight="600" fill="var(--fg)">Performance Engine</text>
@@ -180,9 +172,9 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
           </g>
 
           {/* Connectors: 3 Engines -> Merge Queue */}
-          <path d="M 240 65 C 378 65, 456 126, 536 218" fill="none" stroke={wireStroke(focus === "engines")} strokeWidth={wireWidth(focus === "engines")} markerEnd="url(#pf-head)" />
-          <path d="M 240 121 C 374 121, 452 162, 532 226" fill="none" stroke={wireStroke(focus === "engines")} strokeWidth={wireWidth(focus === "engines")} markerEnd="url(#pf-head)" />
-          <path d="M 240 177 C 368 177, 448 202, 528 234" fill="none" stroke={wireStroke(focus === "engines")} strokeWidth={wireWidth(focus === "engines")} markerEnd="url(#pf-head)" />
+          <path d="M 240 65 C 378 65, 456 126, 534 218" fill="none" stroke={wireStroke(focus === "engines")} strokeWidth={wireWidth(focus === "engines")} markerEnd="url(#pf-head)" />
+          <path d="M 240 121 C 374 121, 452 162, 530 226" fill="none" stroke={wireStroke(focus === "engines")} strokeWidth={wireWidth(focus === "engines")} markerEnd="url(#pf-head)" />
+          <path d="M 240 177 C 368 177, 448 202, 526 234" fill="none" stroke={wireStroke(focus === "engines")} strokeWidth={wireWidth(focus === "engines")} markerEnd="url(#pf-head)" />
 
           {/* Group label: 02 Blind 2x2 Task Gate */}
           <text x="26" y="232" fontSize="10.5" fontFamily="var(--font-mono)" fill="var(--fg-faint)">
@@ -221,52 +213,52 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
 
           {/* Reviewer 1 */}
           <g className="pf-node" onMouseEnter={() => setFocus("task-gate")} onClick={() => onSelectTab("tasks")}>
-            <rect className="pf-node-box" x="336" y="244" width="132" height="38" rx="6" fill="var(--bg-surface)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
-            <circle cx="350" cy="263" r="3" fill="var(--ws-perf)" />
-            <text x="360" y="267" fontSize="12" fontWeight="600" fill="var(--fg)">Reviewer 1</text>
+            <rect className="pf-node-box" x="334" y="244" width="132" height="38" rx="6" fill="var(--bg-surface)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
+            <circle cx="348" cy="263" r="3" fill="var(--ws-perf)" />
+            <text x="358" y="267" fontSize="12" fontWeight="600" fill="var(--fg)">Reviewer 1</text>
           </g>
 
           {/* Reviewer 2 */}
           <g className="pf-node" onMouseEnter={() => setFocus("task-gate")} onClick={() => onSelectTab("tasks")}>
-            <rect className="pf-node-box" x="336" y="324" width="132" height="38" rx="6" fill="var(--bg-surface)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
-            <circle cx="350" cy="343" r="3" fill="var(--ws-perf)" />
-            <text x="360" y="347" fontSize="12" fontWeight="600" fill="var(--fg)">Reviewer 2</text>
+            <rect className="pf-node-box" x="334" y="324" width="132" height="38" rx="6" fill="var(--bg-surface)" stroke={focus === "task-gate" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
+            <circle cx="348" cy="343" r="3" fill="var(--ws-perf)" />
+            <text x="358" y="347" fontSize="12" fontWeight="600" fill="var(--fg)">Reviewer 2</text>
           </g>
 
           {/* 2x2 cross-review wires */}
-          <line x1="266" y1="261" x2="332" y2="261" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
-          <line x1="266" y1="268" x2="332" y2="338" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
-          <line x1="266" y1="338" x2="332" y2="268" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
-          <line x1="266" y1="345" x2="332" y2="345" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
+          <line x1="266" y1="261" x2="330" y2="261" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
+          <line x1="266" y1="268" x2="330" y2="338" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
+          <line x1="266" y1="338" x2="330" y2="268" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
+          <line x1="266" y1="345" x2="330" y2="345" stroke={wireStroke(focus === "task-gate")} strokeWidth={wireWidth(focus === "task-gate")} markerEnd="url(#pf-head)" />
 
-          <text x="402" y="380" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--fg-muted)">
+          <text x="400" y="380" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--fg-muted)">
             nobody reviews their own work
           </text>
 
           {/* Reviewers -> Merge Queue */}
-          <path d="M 468 263 C 498 263, 504 268, 526 274" fill="none" stroke={wireStroke(focus === "task-gate" || focus === "merge-queue")} strokeWidth={wireWidth(focus === "merge-queue")} markerEnd="url(#pf-head)" />
-          <path d="M 468 343 C 498 343, 504 316, 526 306" fill="none" stroke={wireStroke(focus === "task-gate" || focus === "merge-queue")} strokeWidth={wireWidth(focus === "merge-queue")} markerEnd="url(#pf-head)" />
+          <path d="M 466 263 C 496 263, 502 268, 522 274" fill="none" stroke={wireStroke(focus === "task-gate" || focus === "merge-queue")} strokeWidth={wireWidth(focus === "merge-queue")} markerEnd="url(#pf-head)" />
+          <path d="M 466 343 C 496 343, 502 316, 522 306" fill="none" stroke={wireStroke(focus === "task-gate" || focus === "merge-queue")} strokeWidth={wireWidth(focus === "merge-queue")} markerEnd="url(#pf-head)" />
 
           {/* Merge Queue */}
           <g className="pf-node" onMouseEnter={() => setFocus("merge-queue")} onClick={() => onSelectTab("queue")}>
-            <rect className="pf-node-box" x="530" y="220" width="166" height="114" rx="9" fill="var(--bg-surface)" stroke={focus === "merge-queue" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.5" />
-            <rect x="530" y="220" width="166" height="3" rx="1.5" fill="var(--ws-queue)" />
-            <text x="613" y="246" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--fg)">
+            <rect className="pf-node-box" x="526" y="220" width="164" height="114" rx="9" fill="var(--bg-surface)" stroke={focus === "merge-queue" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.5" />
+            <rect x="526" y="220" width="164" height="3" rx="1.5" fill="var(--ws-queue)" />
+            <text x="608" y="246" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--fg)">
               merge queue
             </text>
-            <text x="613" y="266" textAnchor="middle" fontSize="10.5" fill="var(--fg-muted)">
+            <text x="608" y="266" textAnchor="middle" fontSize="10.5" fill="var(--fg-muted)">
               only way into main · no PRs
             </text>
-            <text x="613" y="282" textAnchor="middle" fontSize="10.5" fill="var(--fg-muted)">
+            <text x="608" y="282" textAnchor="middle" fontSize="10.5" fill="var(--fg-muted)">
               batches of 3 or less
             </text>
-            <line x1="546" y1="296" x2="680" y2="296" stroke="var(--line)" strokeWidth="1" />
-            <text x="613" y="317" textAnchor="middle" fontSize="11" fontFamily="var(--font-mono)" fill="var(--fg)">
+            <line x1="542" y1="296" x2="674" y2="296" stroke="var(--line)" strokeWidth="1" />
+            <text x="608" y="317" textAnchor="middle" fontSize="11" fontFamily="var(--font-mono)" fill="var(--fg)">
               {pendingCount}/3 queued · {evictedCount} evicted
             </text>
           </g>
 
-          {/* Cross-OS Matrix */}
+          {/* Cross-OS Matrix (widened to 148px so status never collides with Windows) */}
           {(
             [
               { y: 204, label: "Linux", state: linuxS },
@@ -275,104 +267,168 @@ export function PipelineDiagram({ repo, pstackHealth, onSelectTab }: PipelineDia
             ] as const
           ).map((os) => (
             <g key={os.label} className="pf-node" onMouseEnter={() => setFocus("cross-os")} onClick={() => onSelectTab("queue")}>
-              <rect className="pf-node-box" x="760" y={os.y} width="126" height="40" rx="6" fill="var(--bg-surface)" stroke={focus === "cross-os" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
-              <circle cx="774" cy={os.y + 20} r="3" fill={os.state.fill} />
-              <text x="784" y={os.y + 24} fontSize="12" fontWeight="600" fill="var(--fg)">{os.label}</text>
-              <text x="875" y={os.y + 24} textAnchor="end" fontSize="9.5" fontFamily="var(--font-mono)" fill={os.state.fill}>
+              <rect className="pf-node-box" x="746" y={os.y} width="148" height="40" rx="6" fill="var(--bg-surface)" stroke={focus === "cross-os" ? "var(--fg)" : "var(--line-strong)"} strokeWidth="1.2" />
+              <circle cx="760" cy={os.y + 20} r="3" fill={os.state.fill} />
+              <text x="770" y={os.y + 24} fontSize="12" fontWeight="600" fill="var(--fg)">{os.label}</text>
+              <text x="884" y={os.y + 24} textAnchor="end" fontSize="9.5" fontFamily="var(--font-mono)" fontWeight="600" fill={os.state.fill}>
                 {os.state.text}
               </text>
             </g>
           ))}
 
-          <text x="823" y="370" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--fg-muted)">
+          <text x="820" y="370" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--fg-muted)">
             same SHA on all 3
           </text>
 
           {/* Queue -> OS */}
-          <path d="M 696 266 C 724 258, 732 228, 756 224" fill="none" stroke={wireStroke(focus === "cross-os")} strokeWidth={wireWidth(focus === "cross-os")} markerEnd="url(#pf-head)" />
-          <path d="M 696 278 L 756 278" fill="none" stroke={wireStroke(focus === "cross-os")} strokeWidth={wireWidth(focus === "cross-os")} markerEnd="url(#pf-head)" />
-          <path d="M 696 290 C 724 298, 732 328, 756 332" fill="none" stroke={wireStroke(focus === "cross-os")} strokeWidth={wireWidth(focus === "cross-os")} markerEnd="url(#pf-head)" />
+          <path d="M 690 266 C 716 258, 722 228, 742 224" fill="none" stroke={wireStroke(focus === "cross-os")} strokeWidth={wireWidth(focus === "cross-os")} markerEnd="url(#pf-head)" />
+          <path d="M 690 278 L 742 278" fill="none" stroke={wireStroke(focus === "cross-os")} strokeWidth={wireWidth(focus === "cross-os")} markerEnd="url(#pf-head)" />
+          <path d="M 690 290 C 716 298, 722 328, 742 332" fill="none" stroke={wireStroke(focus === "cross-os")} strokeWidth={wireWidth(focus === "cross-os")} markerEnd="url(#pf-head)" />
 
           {/* Bisect feedback arc */}
           <path
             className="pf-flow-dash"
-            d="M 820 202 C 782 140, 666 142, 620 216"
+            d="M 818 202 C 778 140, 662 142, 616 216"
             fill="none"
             stroke="var(--sig-err)"
             strokeWidth="1.5"
             strokeDasharray="5 4"
             markerEnd="url(#pf-head-err)"
           />
-          <text x="748" y="108" textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--sig-err)">
+          <text x="744" y="108" textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--sig-err)">
             fails? split batch in half
           </text>
-          <text x="748" y="123" textAnchor="middle" fontSize="10.5" fill="var(--fg-muted)">
+          <text x="744" y="123" textAnchor="middle" fontSize="10.5" fill="var(--fg-muted)">
             kick out bad commit, land the rest
           </text>
 
           {/* main node */}
           <g className="pf-node" onMouseEnter={() => setFocus("main")} onClick={() => onSelectTab("queue")}>
-            <rect className="pf-node-box" x="944" y="254" width="94" height="48" rx="7" fill="var(--bg-surface)" stroke={focus === "main" ? "var(--fg)" : "var(--sig-ok-line)"} strokeWidth="1.5" />
-            <text x="991" y="274" textAnchor="middle" fontSize="12.5" fontWeight="600" fill="var(--fg)">main</text>
-            <text x="991" y="291" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--sig-ok)">
+            <rect className="pf-node-box" x="944" y="254" width="96" height="48" rx="7" fill="var(--bg-surface)" stroke={focus === "main" ? "var(--fg)" : "var(--sig-ok-line)"} strokeWidth="1.5" />
+            <text x="992" y="274" textAnchor="middle" fontSize="12.5" fontWeight="600" fill="var(--fg)">main</text>
+            <text x="992" y="291" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--sig-ok)">
               {mainSha}
             </text>
           </g>
 
           {/* OS -> main */}
-          <path d="M 886 224 C 914 228, 922 262, 940 270" fill="none" stroke={wireStroke(focus === "main")} strokeWidth={wireWidth(focus === "main")} markerEnd="url(#pf-head)" />
-          <path d="M 886 278 L 940 278" fill="none" stroke={wireStroke(focus === "main")} strokeWidth={wireWidth(focus === "main")} markerEnd="url(#pf-head)" />
-          <path d="M 886 332 C 914 328, 922 294, 940 286" fill="none" stroke={wireStroke(focus === "main")} strokeWidth={wireWidth(focus === "main")} markerEnd="url(#pf-head)" />
+          <path d="M 894 224 C 918 228, 924 262, 940 270" fill="none" stroke={wireStroke(focus === "main")} strokeWidth={wireWidth(focus === "main")} markerEnd="url(#pf-head)" />
+          <path d="M 894 278 L 940 278" fill="none" stroke={wireStroke(focus === "main")} strokeWidth={wireWidth(focus === "main")} markerEnd="url(#pf-head)" />
+          <path d="M 894 332 C 918 328, 924 294, 940 286" fill="none" stroke={wireStroke(focus === "main")} strokeWidth={wireWidth(focus === "main")} markerEnd="url(#pf-head)" />
 
-          {/* Bottom-right: Self-improving skill loop */}
+          {/* Bottom-right: Self-improving skill loop with explicit branch arrows */}
           <g className="pf-node" onMouseEnter={() => setFocus("skills-ab")} onClick={() => onSelectTab("skills")}>
             <rect
               className="pf-node-box"
-              x="530"
+              x="526"
               y="394"
-              width="508"
-              height="100"
+              width="514"
+              height="118"
               rx="9"
               fill="var(--bg-chrome)"
               stroke={focus === "skills-ab" ? "var(--fg)" : "var(--line-strong)"}
               strokeWidth="1.2"
             />
 
-            <rect x="544" y="408" width="206" height="33" rx="5" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1" />
-            <text x="554" y="423" fontSize="11" fontWeight="600" fill="var(--fg)">skills = judgement</text>
-            <text x="554" y="435" fontSize="9.5" fill="var(--fg-muted)">principles · goals · research</text>
+            <rect x="540" y="412" width="206" height="38" rx="5" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1" />
+            <text x="550" y="428" fontSize="11.5" fontWeight="600" fill="var(--fg)">skills = judgement</text>
+            <text x="550" y="443" fontSize="9.8" fill="var(--fg-muted)">principles · goals · research</text>
 
-            <rect x="544" y="449" width="206" height="33" rx="5" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1" />
-            <text x="554" y="464" fontSize="11" fontWeight="600" fill="var(--fg)">code + tests = rules</text>
-            <text x="554" y="476" fontSize="9.5" fill="var(--fg-muted)">mechanics enforced in code</text>
+            <rect x="540" y="460" width="206" height="38" rx="5" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1" />
+            <text x="550" y="476" fontSize="11.5" fontWeight="600" fill="var(--fg)">code + tests = rules</text>
+            <text x="550" y="491" fontSize="9.8" fill="var(--fg-muted)">mechanics enforced in code</text>
 
-            <text x="768" y="414" fontSize="9.5" fontFamily="var(--font-mono)" fill="var(--fg-faint)">
+            <text x="766" y="412" fontSize="9.5" fontFamily="var(--font-mono)" fill="var(--fg-faint)">
               EVERY SKILL EDIT
             </text>
 
-            <rect x="768" y="421" width="90" height="26" rx="5" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1" />
-            <text x="813" y="438" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--fg)">edit skill</text>
+            <rect x="766" y="420" width="90" height="26" rx="5" fill="var(--bg-surface)" stroke="var(--line-strong)" strokeWidth="1" />
+            <text x="811" y="437" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--fg)">edit skill</text>
 
-            <line x1="858" y1="434" x2="880" y2="434" stroke="var(--fg-muted)" strokeWidth="1.2" markerEnd="url(#pf-head)" />
+            <line x1="856" y1="433" x2="880" y2="433" stroke="var(--fg-muted)" strokeWidth="1.2" markerEnd="url(#pf-head)" />
 
-            <rect x="884" y="421" width="140" height="26" rx="5" fill="var(--bg-surface)" stroke="var(--ws-queue)" strokeWidth="1.2" />
-            <text x="954" y="438" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--fg)">blind A/B test</text>
+            <rect x="884" y="420" width="142" height="26" rx="5" fill="var(--bg-surface)" stroke="var(--ws-queue)" strokeWidth="1.2" />
+            <text x="955" y="437" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--fg)">blind A/B test</text>
 
-            <rect x="768" y="458" width="128" height="24" rx="5" fill="var(--sig-ok-bg)" stroke="var(--sig-ok-line)" strokeWidth="1" />
-            <text x="832" y="474" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--sig-ok)">
+            {/* Explicit elbow arrows from blind A/B test -> ship / drop */}
+            <path d="M 936 446 L 936 458 L 830 458 L 830 470" fill="none" stroke="var(--sig-ok)" strokeWidth="1.3" markerEnd="url(#pf-head-ok)" />
+            <path d="M 974 446 L 974 470" fill="none" stroke="var(--sig-err)" strokeWidth="1.3" markerEnd="url(#pf-head-err)" />
+
+            <rect x="766" y="474" width="128" height="24" rx="5" fill="var(--sig-ok-bg)" stroke="var(--sig-ok-line)" strokeWidth="1" />
+            <text x="830" y="490" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--sig-ok)">
               better → ship ({shippedSkills})
             </text>
 
-            <rect x="906" y="458" width="118" height="24" rx="5" fill="var(--sig-err-bg)" stroke="var(--sig-err-line)" strokeWidth="1" />
-            <text x="965" y="474" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--sig-err)">
+            <rect x="906" y="474" width="120" height="24" rx="5" fill="var(--sig-err-bg)" stroke="var(--sig-err-line)" strokeWidth="1" />
+            <text x="966" y="490" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--sig-err)">
               worse → drop ({droppedSkills})
             </text>
           </g>
         </svg>
       </div>
 
-      {/* Live Schematic Inspector Footer */}
-      <div className="pf-stage-inspector">
+      {/* Narrow side-pane viewport (< 620px): vertical schematic with zero horizontal clipping */}
+      <div className="pf-schematic-compact">
+        <button className="pf-compact-stage" onClick={() => onSelectTab("tasks")}>
+          <div className="pf-row">
+            <span className="pf-mono pf-faint">01 · PARALLEL WORKSTREAMS</span>
+            <span className="pf-mono pf-muted">{coordCount + featCount + perfCount} tasks</span>
+          </div>
+          <div className="pf-compact-chips">
+            <span className="pf-tag"><span className="pf-dot coord" />Coordinator {coordCount}</span>
+            <span className="pf-tag"><span className="pf-dot feature" />Feature {featCount}</span>
+            <span className="pf-tag"><span className="pf-dot performance" />Perf {perfCount}</span>
+          </div>
+        </button>
+
+        <div className="pf-compact-arrow">↓</div>
+
+        <button className="pf-compact-stage" onClick={() => onSelectTab("tasks")}>
+          <div className="pf-row">
+            <span className="pf-mono pf-faint">02 · BLIND 2x2 GATE (4 MODELS)</span>
+            <span className="pf-mono pf-muted">no self-review</span>
+          </div>
+          <div className="pf-compact-chips">
+            <span className="pf-tag"><span className="pf-dot feature" />Builder A</span>
+            <span className="pf-mono pf-faint">║ WALL ║</span>
+            <span className="pf-tag"><span className="pf-dot feature" />Builder B</span>
+            <span className="pf-mono pf-faint">→</span>
+            <span className="pf-tag"><span className="pf-dot performance" />Rev 1 &amp; 2</span>
+          </div>
+        </button>
+
+        <div className="pf-compact-arrow">↓</div>
+
+        <button className="pf-compact-stage" onClick={() => onSelectTab("queue")}>
+          <div className="pf-row">
+            <span className="pf-mono pf-faint">03 · MERGE QUEUE → main@{mainSha}</span>
+            <span className="pf-mono">{pendingCount}/3 · {evictedCount} evicted</span>
+          </div>
+          <div className="pf-compact-chips">
+            <span className={`pf-tag ${linuxS.cls}`}>Linux {linuxS.text}</span>
+            <span className={`pf-tag ${macosS.cls}`}>macOS {macosS.text}</span>
+            <span className={`pf-tag ${winS.cls}`}>Windows {winS.text}</span>
+            <span className="pf-tag ok">main ({landedCount})</span>
+          </div>
+        </button>
+
+        <div className="pf-compact-arrow">↓</div>
+
+        <button className="pf-compact-stage" onClick={() => onSelectTab("skills")}>
+          <div className="pf-row">
+            <span className="pf-mono pf-faint">04 · SKILLS = JUDGEMENT · CODE = RULES</span>
+            <span className="pf-mono pf-muted">{dpCount} DP · {goalCount} goals</span>
+          </div>
+          <div className="pf-compact-chips">
+            <span className="pf-tag">blind A/B</span>
+            <span className="pf-tag ok">ship {shippedSkills}</span>
+            <span className="pf-tag err">drop {droppedSkills}</span>
+          </div>
+        </button>
+      </div>
+
+      {/* Live Schematic Inspector Footer (wide only) */}
+      <div className="pf-stage-inspector pf-schematic-wide">
         <div className="pf-row-left" style={{ gap: 10 }}>
           <span className="pf-mono" style={{ fontWeight: 600, color: "var(--fg)" }}>
             {activeInfo.title}

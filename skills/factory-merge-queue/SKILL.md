@@ -72,7 +72,7 @@ node ~/.gemini/config/plugins/pstack-factory/scripts/merge-queue.mjs status --re
 
 - **Landed commits:** Confirm `git rev-parse main` matches the latest `landing-receipt.json` `landingSha`, then push with `PSTACK_FACTORY_QUEUE_TICKET=<receipt> git push origin main` (only when the user authorized pushing to remote).
 - **Evicted (bad) commits:** Inspect the rejection record in `.pstack-factory/queue/state.json` (failing OS, exit code, log excerpt). Route the diagnostic back to the originating engine (`Coordinator`, `Feature Engine`, or `Performance Engine`) for a fresh fix through `factory-task`.
-- **Cherry-pick conflict:** If an otherwise clean commit conflicts with a commit that just landed ahead of it, resolve via `pstack`'s [`fix-merge-conflicts`](../../../pstack/skills/fix-merge-conflicts/SKILL.md), re-verify with the independent reviewers (no self-review), and re-enqueue.
+- **Cherry-pick conflict:** If an otherwise clean commit conflicts with a commit that just landed ahead of it, resolve via `pstack`'s `fix-merge-conflicts` (`~/.gemini/config/plugins/pstack/skills/fix-merge-conflicts/SKILL.md`), re-verify with the independent reviewers (no self-review), and re-enqueue.
 
 ## Verification
 

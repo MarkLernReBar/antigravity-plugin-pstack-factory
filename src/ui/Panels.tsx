@@ -183,14 +183,17 @@ export function TasksPanel({
               <div className="pf-wall-grid">
                 <div className="pf-seat-col">
                   <div className="pf-seat-line">
-                    <span className="pf-muted">Builder A</span>
+                    <span className="pf-seat-role">Builder A</span>
                     <span className="pf-mono">
                       {task.seats.builderA}
                       {task.winnerSeat === "builderA" ? " · won" : ""}
                     </span>
                   </div>
+                  <div className="pf-wall-divider" title="Builder A and Builder B cannot see each other">
+                    wall · blind
+                  </div>
                   <div className="pf-seat-line">
-                    <span className="pf-muted">Builder B</span>
+                    <span className="pf-seat-role">Builder B</span>
                     <span className="pf-mono">
                       {task.seats.builderB}
                       {task.winnerSeat === "builderB" ? " · won" : ""}
@@ -198,26 +201,27 @@ export function TasksPanel({
                   </div>
                 </div>
 
-                <div className="pf-wall-bar" title="Builder A and Builder B cannot see each other">
-                  wall
+                <div className="pf-cross-arrow" title="Both blinded submissions reviewed by both independent reviewers">
+                  <span className="pf-arrow-h">2x2 →</span>
+                  <span className="pf-arrow-v">↓ 2x2 review</span>
                 </div>
 
-                <div className="pf-seat-col">
+                <div className="pf-seat-col" style={{ justifyContent: "space-between" }}>
                   <div className="pf-seat-line">
-                    <span className="pf-muted">Reviewer 1</span>
+                    <span className="pf-seat-role">Reviewer 1</span>
                     <span className="pf-mono">
                       {task.seats.reviewer1}
                       {task.reviewers.reviewer1
-                        ? ` · ${task.reviewers.reviewer1.score}/10 (${task.reviewers.reviewer1.commandsCount} run)`
+                        ? ` · ${task.reviewers.reviewer1.score}/10 (${task.reviewers.reviewer1.commandsCount} cmd)`
                         : ""}
                     </span>
                   </div>
                   <div className="pf-seat-line">
-                    <span className="pf-muted">Reviewer 2</span>
+                    <span className="pf-seat-role">Reviewer 2</span>
                     <span className="pf-mono">
                       {task.seats.reviewer2}
                       {task.reviewers.reviewer2
-                        ? ` · ${task.reviewers.reviewer2.score}/10 (${task.reviewers.reviewer2.commandsCount} run)`
+                        ? ` · ${task.reviewers.reviewer2.score}/10 (${task.reviewers.reviewer2.commandsCount} cmd)`
                         : ""}
                     </span>
                   </div>
@@ -669,7 +673,9 @@ export function TrailPanel({ repo }: { repo: ActiveRepoSnapshot }) {
       <div className="pf-section-head">
         <div>
           <h2 className="pf-section-title">Decision Logbook</h2>
-          <div className="pf-section-sub">Append-only TSV trail at `.pstack-factory/decisions.tsv`.</div>
+          <div className="pf-section-sub">
+            Append-only TSV trail at <code className="pf-mono">.pstack-factory/decisions.tsv</code>.
+          </div>
         </div>
         <div className="pf-controls">
           <input
