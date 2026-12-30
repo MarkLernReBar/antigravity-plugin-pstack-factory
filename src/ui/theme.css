@@ -1,0 +1,867 @@
+/* pstack Factory — Architectural Drafting Table UI
+ * Restrained monochrome surfaces, tabular numeric precision,
+ * and three whisper-quiet semantic signals. */
+
+:root {
+  color-scheme: light;
+  --bg: var(--color-background-primary, #f8f8f6);
+  --bg-chrome: var(--color-background-secondary, #f2f2ef);
+  --bg-surface: #ffffff;
+  --bg-subtle: var(--color-background-tertiary, #eeeeea);
+  --bg-hover: rgba(18, 22, 28, 0.045);
+
+  --fg: var(--color-text-primary, #181b20);
+  --fg-body: #323740;
+  --fg-muted: var(--color-text-secondary, #626873);
+  --fg-faint: var(--color-text-tertiary, #8c929d);
+
+  --ink-inv-bg: #181b20;
+  --ink-inv-fg: #f8f8f6;
+
+  --line: var(--color-border-primary, rgba(18, 22, 28, 0.09));
+  --line-strong: var(--color-border-secondary, rgba(18, 22, 28, 0.16));
+  --dot: rgba(18, 22, 28, 0.075);
+
+  /* Three restrained semantic signals */
+  --sig-ok: #1e7448;
+  --sig-ok-bg: rgba(30, 116, 72, 0.075);
+  --sig-ok-line: rgba(30, 116, 72, 0.24);
+
+  --sig-warn: #945d14;
+  --sig-warn-bg: rgba(148, 93, 20, 0.08);
+  --sig-warn-line: rgba(148, 93, 20, 0.24);
+
+  --sig-err: #b33830;
+  --sig-err-bg: rgba(179, 56, 48, 0.075);
+  --sig-err-line: rgba(179, 56, 48, 0.24);
+
+  /* Subtle workstream indicator inks (dots & hairlines only) */
+  --ws-coord: #b4531a;
+  --ws-feature: #1e7448;
+  --ws-perf: #2759a5;
+  --ws-queue: #5b439e;
+
+  --font-ui: var(--font-sans, "SF Pro Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif);
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --sh-subtle: 0 1px 2px rgba(18, 22, 28, 0.035), 0 4px 12px rgba(18, 22, 28, 0.025);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --r-sm: 5px;
+  --r-md: 8px;
+  --r-lg: 10px;
+}
+
+:root[data-theme="dark"],
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: var(--color-background-primary, #0e1014);
+  --bg-chrome: var(--color-background-secondary, #13161b);
+  --bg-surface: #171b22;
+  --bg-subtle: var(--color-background-tertiary, #1c2029);
+  --bg-hover: rgba(235, 240, 248, 0.055);
+
+  --fg: var(--color-text-primary, #eceff4);
+  --fg-body: #cbd1dc;
+  --fg-muted: var(--color-text-secondary, #8d95a5);
+  --fg-faint: var(--color-text-tertiary, #616877);
+
+  --ink-inv-bg: #eceff4;
+  --ink-inv-fg: #11141a;
+
+  --line: var(--color-border-primary, rgba(235, 240, 248, 0.085));
+  --line-strong: var(--color-border-secondary, rgba(235, 240, 248, 0.16));
+  --dot: rgba(235, 240, 248, 0.06);
+
+  --sig-ok: #58c08a;
+  --sig-ok-bg: rgba(88, 192, 138, 0.10);
+  --sig-ok-line: rgba(88, 192, 138, 0.28);
+
+  --sig-warn: #deb05a;
+  --sig-warn-bg: rgba(222, 176, 90, 0.10);
+  --sig-warn-line: rgba(222, 176, 90, 0.28);
+
+  --sig-err: #e4746d;
+  --sig-err-bg: rgba(228, 116, 109, 0.10);
+  --sig-err-line: rgba(228, 116, 109, 0.28);
+
+  --ws-coord: #e08d56;
+  --ws-feature: #58c08a;
+  --ws-perf: #73a2e6;
+  --ws-queue: #a794e2;
+
+  --sh-subtle: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  min-width: 0;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--fg);
+  outline-offset: 2px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ---------- Shell & Chrome ---------- */
+
+.pf-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 100vh;
+  background: var(--bg);
+}
+
+.pf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-chrome);
+  flex-wrap: wrap;
+}
+
+.pf-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.pf-mark {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: var(--fg);
+}
+
+.pf-brand-title {
+  font-weight: 600;
+  font-size: 13.5px;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.pf-sep {
+  width: 1px;
+  height: 13px;
+  background: var(--line-strong);
+}
+
+.pf-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sig-ok);
+  flex-shrink: 0;
+}
+
+.pf-live-dot.idle {
+  background: var(--sig-warn);
+}
+
+.pf-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ---------- Tabs ---------- */
+
+.pf-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  overflow-x: auto;
+}
+
+.pf-tab-list {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.pf-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 1px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg-muted);
+  background: transparent;
+  border: none;
+  border-bottom: 1.5px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.pf-tab:hover {
+  color: var(--fg);
+}
+
+.pf-tab.active {
+  color: var(--fg);
+  font-weight: 600;
+  border-bottom-color: var(--fg);
+}
+
+.pf-tab-num {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-faint);
+}
+
+.pf-tab.active .pf-tab-num {
+  color: var(--fg-muted);
+}
+
+/* ---------- Main Canvas ---------- */
+
+.pf-main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 20px 24px;
+}
+
+.pf-container {
+  max-width: 1120px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  animation: pf-enter 180ms var(--ease);
+}
+
+@keyframes pf-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ---------- Inputs & Buttons ---------- */
+
+.pf-select,
+.pf-input,
+.pf-textarea {
+  font-size: 12px;
+  color: var(--fg);
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  padding: 5px 9px;
+  outline: none;
+  transition: border-color 140ms var(--ease);
+}
+
+.pf-select:focus,
+.pf-input:focus,
+.pf-textarea:focus {
+  border-color: var(--fg);
+}
+
+.pf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  color: var(--fg);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms var(--ease), border-color 120ms var(--ease), transform 90ms var(--ease);
+}
+
+.pf-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  border-color: var(--fg-faint);
+}
+
+.pf-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.pf-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pf-btn.primary {
+  background: var(--ink-inv-bg);
+  border-color: var(--ink-inv-bg);
+  color: var(--ink-inv-fg);
+}
+
+.pf-btn.primary:hover:not(:disabled) {
+  opacity: 0.88;
+  background: var(--ink-inv-bg);
+}
+
+.pf-btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fg-muted);
+}
+
+.pf-btn.ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg);
+  border-color: transparent;
+}
+
+.pf-btn.sm {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+/* ---------- Quiet Tags & Signals ---------- */
+
+.pf-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  background: var(--bg-subtle);
+  color: var(--fg-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-tag.ok {
+  color: var(--sig-ok);
+  background: var(--sig-ok-bg);
+  border-color: var(--sig-ok-line);
+}
+
+.pf-tag.warn {
+  color: var(--sig-warn);
+  background: var(--sig-warn-bg);
+  border-color: var(--sig-warn-line);
+}
+
+.pf-tag.err {
+  color: var(--sig-err);
+  background: var(--sig-err-bg);
+  border-color: var(--sig-err-line);
+}
+
+.pf-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--fg-faint);
+}
+
+.pf-dot.coord { background: var(--ws-coord); }
+.pf-dot.feature { background: var(--ws-feature); }
+.pf-dot.performance { background: var(--ws-perf); }
+.pf-dot.queue { background: var(--ws-queue); }
+.pf-dot.ok { background: var(--sig-ok); }
+.pf-dot.err { background: var(--sig-err); }
+.pf-dot.warn { background: var(--sig-warn); }
+
+.pf-mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-muted { color: var(--fg-muted); }
+.pf-faint { color: var(--fg-faint); }
+
+/* ---------- Section Framing (Flat, Breathing) ---------- */
+
+.pf-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pf-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.pf-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+  margin: 0;
+}
+
+.pf-section-sub {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+/* ---------- Plain Breathing KPI Strip (Unboxed) ---------- */
+
+.pf-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 12px 20px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.pf-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pf-metric-val {
+  font-family: var(--font-mono);
+  font-size: 21px;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+
+.pf-metric-val.ok { color: var(--sig-ok); }
+.pf-metric-val.err { color: var(--sig-err); }
+.pf-metric-val.warn { color: var(--sig-warn); }
+
+.pf-metric-label {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+/* ---------- Drafting Stage (Pipeline Schematic) ---------- */
+
+.pf-stage {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background-color: var(--bg-surface);
+  background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+  background-size: 16px 16px;
+  box-shadow: var(--sh-subtle);
+  overflow: hidden;
+}
+
+.pf-stage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-chrome);
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+
+.pf-stage-canvas {
+  padding: 12px 14px 10px;
+  overflow-x: auto;
+}
+
+.pf-diagram-svg {
+  width: 100%;
+  min-width: 680px;
+  height: auto;
+  display: block;
+}
+
+.pf-node {
+  cursor: pointer;
+  transition: opacity 150ms var(--ease);
+}
+
+.pf-node:hover .pf-node-box {
+  stroke: var(--fg);
+}
+
+.pf-stage-inspector {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-chrome);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pf-flow-dash {
+    animation: pf-dash 18s linear infinite;
+  }
+  @keyframes pf-dash {
+    to {
+      stroke-dashoffset: -120;
+    }
+  }
+}
+
+/* ---------- Surfaces & Grids ---------- */
+
+.pf-surface {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  box-shadow: var(--sh-subtle);
+}
+
+.pf-drawer {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: pf-enter 150ms var(--ease);
+}
+
+.pf-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.pf-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 14px;
+}
+
+.pf-engine-card {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  padding: 13px 14px 13px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 140ms var(--ease);
+}
+
+.pf-engine-card:hover {
+  border-color: var(--line-strong);
+}
+
+.pf-engine-rail {
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+}
+
+/* ---------- Task List Rows (Flat, Un-nested) ---------- */
+
+.pf-list {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.pf-list-row {
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pf-list-row + .pf-list-row {
+  border-top: 1px solid var(--line);
+}
+
+.pf-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pf-row-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pf-wall-grid {
+  display: grid;
+  grid-template-columns: 1fr 28px 1fr;
+  gap: 10px;
+  align-items: stretch;
+}
+
+.pf-seat-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+.pf-seat-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.pf-wall-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+  border-radius: 4px;
+  border: 1px dashed var(--line-strong);
+  background: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 4px,
+    var(--line) 4px,
+    var(--line) 5px
+  );
+}
+
+/* ---------- 3-Slot Merge Batch Tray ---------- */
+
+.pf-tray {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 600px) {
+  .pf-tray {
+    grid-template-columns: 1fr;
+  }
+}
+
+.pf-slot {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  padding: 11px 12px;
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 76px;
+}
+
+.pf-slot.empty {
+  border-style: dashed;
+  background: transparent;
+  justify-content: center;
+  color: var(--fg-faint);
+}
+
+/* ---------- A/B Bars & Tables ---------- */
+
+.pf-ab-track {
+  display: flex;
+  height: 5px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  gap: 1px;
+}
+
+.pf-ab-win { background: var(--sig-ok); }
+.pf-ab-tie { background: var(--sig-warn); }
+.pf-ab-loss { background: var(--sig-err); }
+
+.pf-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+}
+
+.pf-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.pf-table th,
+.pf-table td {
+  text-align: left;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+.pf-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.pf-table th {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  background: var(--bg-chrome);
+  white-space: nowrap;
+}
+
+.pf-table tbody tr:hover td {
+  background: var(--bg-hover);
+}
+
+/* ---------- Forms, Notices, Empty, Footer ---------- */
+
+.pf-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 10px;
+}
+
+.pf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pf-field label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+
+.pf-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  font-size: 12px;
+  box-shadow: var(--sh-subtle);
+}
+
+.pf-toast.err {
+  border-color: var(--sig-err-line);
+  background: var(--sig-err-bg);
+}
+
+.pf-empty {
+  padding: 28px 18px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-lg);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.pf-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-chrome);
+  font-size: 11px;
+  color: var(--fg-faint);
+  flex-wrap: wrap;
+}
+
+.pf-kbd {
+  display: inline-block;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--bg-surface);
+  color: var(--fg-muted);
+}

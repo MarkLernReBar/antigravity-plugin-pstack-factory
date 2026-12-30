@@ -1,0 +1,36 @@
+{
+  "name": "antigravity-plugin-pstack-factory",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MarkLernReBar/antigravity-plugin-pstack-factory.git"
+  },
+  "homepage": "https://github.com/MarkLernReBar/antigravity-plugin-pstack-factory#readme",
+  "description": "Autonomous multi-engine software factory MCP App UI and enforcement engine built on pstack.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/factory.test.mjs && tsx --test tests/mcp.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.7.0"
+  }
+}

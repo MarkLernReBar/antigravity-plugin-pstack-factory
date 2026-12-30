@@ -1,0 +1,92 @@
+name: pstack Factory Merge Queue Matrix
+
+on:
+  push:
+    branches:
+      - 'mq/batch-*'
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Exact integration commit SHA to verify across Linux, macOS, and Windows'
+        required: true
+        type: string
+      batch_id:
+        description: 'Merge queue batch identifier'
+        required: true
+        type: string
+      test_command:
+        description: 'Repository test command to execute on each OS'
+        required: false
+        default: 'npm test'
+        type: string
+
+concurrency:
+  group: mq-${{ inputs.batch_id || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  verify-os:
+    name: Verify (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+          - platform: macos
+            runner: macos-latest
+          - platform: windows
+            runner: windows-latest
+
+    steps:
+      - name: Checkout exact batch commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Assert exact commit SHA
+        shell: bash
+        run: |
+          EXPECTED="${{ inputs.commit_sha || github.sha }}"
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "SHA mismatch: expected $EXPECTED, got $ACTUAL" >&2
+            exit 1
+          fi
+          echo "Verified exact commit SHA: $ACTUAL on ${{ matrix.platform }}"
+
+      - name: Run repository verification command
+        id: verify
+        shell: bash
+        continue-on-error: true
+        run: |
+          set +e
+          CMD="${{ inputs.test_command || 'npm test' }}"
+          eval "$CMD"
+          EXIT_CODE=$?
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          mkdir -p .mq-verdict
+          STATUS="FAIL"
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            STATUS="PASS"
+          fi
+          cat > ".mq-verdict/${{ matrix.platform }}.json" <<EOF
+          {
+            "batchId": "${{ inputs.batch_id || github.ref_name }}",
+            "platform": "${{ matrix.platform }}",
+            "sha": "$(git rev-parse HEAD)",
+            "status": "$STATUS",
+            "exitCode": $EXIT_CODE
+          }
+          EOF
+          exit "$EXIT_CODE"
+
+      - name: Upload OS verdict receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mq-verdict-${{ inputs.batch_id || github.ref_name }}-${{ matrix.platform }}
+          path: .mq-verdict/${{ matrix.platform }}.json
+          retention-days: 7

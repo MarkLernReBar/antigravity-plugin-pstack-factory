@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "factory": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/mcp-server.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "timeoutSeconds": 120
+    }
+  }
+}

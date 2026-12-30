@@ -1,0 +1,18 @@
+{
+  "name": "pstack-factory",
+  "displayName": "pstack Factory",
+  "version": "0.2.0",
+  "author": {
+    "name": "Mark Lerner",
+    "url": "https://github.com/MarkLernReBar"
+  },
+  "repository": "https://github.com/MarkLernReBar/antigravity-plugin-pstack-factory",
+  "homepage": "https://github.com/MarkLernReBar/antigravity-plugin-pstack-factory#readme",
+  "description": "Autonomous multi-engine software factory built on pstack with an interactive Antigravity MCP App UI. Runs Coordinator, Feature Engine, and Performance Engine in parallel through a blind 2-builder by 2-reviewer 4-model pipeline, a cross-OS bisecting merge queue, and blind A/B self-improving skills.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open pstack Factory to view the live pipeline, 2x2 task gate, cross-OS merge queue, and skill A/B verdicts",
+    "Bootstrap this repo for pstack Factory with /design-principles, /project-goals, and the merge queue",
+    "Run a task through the blind 2-builder and 2-reviewer 4-model pipeline into the merge queue"
+  ]
+}
