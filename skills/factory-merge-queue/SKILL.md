@@ -31,7 +31,27 @@ Read these from `~/.gemini/config/plugins/pstack/skills/`:
 
 ## Workflow
 
-### 1. Enqueue a verified task
+### 1. Initialize target branch & optional repo config
+
+By default the queue targets the repository default branch (`main`). When working on a long-lived feature or recovery branch, target it explicitly while the queue is empty:
+
+```bash
+node ~/.gemini/config/plugins/pstack-factory/scripts/merge-queue.mjs init \
+  --repo . \
+  --target-branch "<branch-name>"
+```
+
+Repositories with generated contract manifests (e.g. `docs/change.json`), local toolchains (`.venv`, `node_modules`), or explicit platform scopes can configure `.pstack-factory/config.json`:
+
+```json
+{
+  "workspaceLinks": [".venv", "workspace/node_modules"],
+  "postCherryPickCmd": [".venv/bin/python", "scripts/update_contract.py"],
+  "requiredPlatforms": ["linux", "macos", "windows"]
+}
+```
+
+### 2. Enqueue a verified task
 
 ```bash
 node ~/.gemini/config/plugins/pstack-factory/scripts/merge-queue.mjs enqueue \
@@ -39,7 +59,7 @@ node ~/.gemini/config/plugins/pstack-factory/scripts/merge-queue.mjs enqueue \
   --admission ".pstack-factory/tasks/<task-slug>/admission.json"
 ```
 
-### 2. Run the queue (cross-OS verification + bisection)
+### 3. Run the queue (cross-OS verification + bisection)
 
 Choose the OS runner mode matching your environment:
 

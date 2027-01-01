@@ -11,7 +11,16 @@ export function listCommitsInRange(repoDir: string, baseSha: string, headSha: st
 export function computeRangePatchId(repoDir: string, baseSha: string, headSha: string): string;
 export function withFileLockSync<T>(lockPath: string, fn: () => T, opts?: { timeoutMs?: number; staleMs?: number }): T;
 export function withFileLock<T>(lockPath: string, fn: () => Promise<T> | T, opts?: { timeoutMs?: number; staleMs?: number }): Promise<T>;
+export interface FactoryRepoConfig {
+  workspaceLinks: string[];
+  postCherryPickCmd: string[] | null;
+  requiredPlatforms: Array<"linux" | "macos" | "windows">;
+  allowWeakReviewer: boolean;
+}
 export function runGit(repoDir: string, args: string[], options?: Record<string, unknown>): string;
+export function resolveGitHookPath(repoDir: string, hookName?: string): string;
+export function writeGitDiffToFile(repoDir: string, range: string, destFile: string): string;
+export function loadFactoryConfig(repoDir: string): FactoryRepoConfig;
 export function writeJsonAtomic(filePath: string, data: unknown): void;
 export function readJson<T = unknown>(filePath: string): T;
 export function ensureFactoryDir(repoDir: string): string;

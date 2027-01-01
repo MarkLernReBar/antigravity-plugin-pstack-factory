@@ -11,13 +11,21 @@ import type {
   EngineKind,
   FactoryOpenPayload,
   FactoryTab,
+  LiveThreadSnapshot,
   PstackHealth,
   RepoEntry,
   TaskDetailPayload,
+  ThreadRole,
 } from "./core/types.js";
 import { PipelineDiagram } from "./ui/PipelineDiagram.js";
 import { QueuePanel, SkillsPanel, TasksPanel, TrailPanel } from "./ui/Panels.js";
-import { buildOverviewHighlights, buildOverviewStatus } from "./ui/humanize.js";
+import { TaskStoryView } from "./ui/TaskStoryView.js";
+import {
+  buildOverviewHighlights,
+  buildOverviewStatus,
+  cleanPreviewText,
+  formatShortTime,
+} from "./ui/humanize.js";
 import "./ui/theme.css";
 
 const TABS: Array<{ id: FactoryTab; label: string; shortLabel: string; keyHint: string }> = [
@@ -57,6 +65,7 @@ function FactoryMark() {
 
 function PstackFactoryApp() {
   const appRef = useRef<App | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const gotToolPayloadRef = useRef(false);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -65,7 +74,10 @@ function PstackFactoryApp() {
   const [canMessage, setCanMessage] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [tab, setTab] = useState<FactoryTab>("pipeline");
-  const [showDiagram, setShowDiagram] = useState(false);
+  const [showDiagram, setShowDiagram] = useState(true);
+  const [storyTaskId, setStoryTaskId] = useState<string | null>(null);
+  const [storyDetail, setStoryDetail] = useState<TaskDetailPayload | null>(null);
+  const [storyLoading, setStoryLoading] = useState(false);
 
   const [pstackHealth, setPstackHealth] = useState<PstackHealth>({
     ok: true,
@@ -87,6 +99,7 @@ function PstackFactoryApp() {
   const [confirmSandboxReset, setConfirmSandboxReset] = useState(false);
   const [copyFallback, setCopyFallback] = useState<{ label: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -119,6 +132,8 @@ function PstackFactoryApp() {
   const selectTab = useCallback(
     (next: FactoryTab) => {
       setTab(next);
+      setStoryTaskId(null);
+      if (mainRef.current) mainRef.current.scrollTop = 0;
       clearNoticeTimer();
       setNotice(null);
       setConfirmSandboxReset(false);
@@ -126,18 +141,22 @@ function PstackFactoryApp() {
     [clearNoticeTimer],
   );
 
-  const applyPayload = useCallback((raw: Record<string, unknown> | null) => {
-    if (!raw || raw.view !== "factory") return;
-    const payload = raw as unknown as FactoryOpenPayload;
-    gotToolPayloadRef.current = true;
-    setPstackHealth(payload.pstackHealth);
-    setDemoSandboxExists(Boolean(payload.demoSandboxExists));
-    setRepos(payload.repos ?? []);
-    setActiveRepo(payload.activeRepo ?? null);
-    if (payload.initialTab) {
-      setTab(payload.initialTab);
-    }
-  }, []);
+  const applyPayload = useCallback(
+    (raw: Record<string, unknown> | null, preserveTab = false) => {
+      if (!raw || raw.view !== "factory") return;
+      const payload = raw as unknown as FactoryOpenPayload;
+      gotToolPayloadRef.current = true;
+      setPstackHealth(payload.pstackHealth);
+      setDemoSandboxExists(Boolean(payload.demoSandboxExists));
+      setRepos(payload.repos ?? []);
+      setActiveRepo(payload.activeRepo ?? null);
+      setLastSyncedAt(new Date().toISOString());
+      if (!preserveTab && payload.initialTab) {
+        setTab(payload.initialTab);
+      }
+    },
+    [],
+  );
 
   const callTool = useCallback(async (name: string, args: Record<string, unknown> = {}) => {
     const app = appRef.current;
@@ -181,9 +200,84 @@ function PstackFactoryApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, [activeRepo?.path, busy, refresh, selectTab]);
 
+  const openTaskStory = useCallback(
+    async (taskId: string) => {
+      if (!activeRepo) return;
+      setStoryTaskId(taskId);
+      setStoryLoading(true);
+      if (mainRef.current) mainRef.current.scrollTop = 0;
+      try {
+        const data = await callTool("app_get_task_detail", { repo: activeRepo.path, taskId });
+        setStoryDetail(data as unknown as TaskDetailPayload);
+      } catch (err) {
+        showError((err as Error).message);
+      } finally {
+        setStoryLoading(false);
+      }
+    },
+    [activeRepo, callTool, showError],
+  );
+
+  // Fast real-time thread streaming poll (2s when active / watching task story, 8s otherwise)
+  useEffect(() => {
+    if (!connected || !activeRepo?.path) return;
+    const isLive =
+      activeRepo.counts.activeTasks > 0 ||
+      (activeRepo.liveThreads?.activeCount ?? 0) > 0 ||
+      Boolean(storyTaskId);
+    const threadIntervalMs = isLive ? 2000 : 8000;
+    const threadTimer = window.setInterval(async () => {
+      if (document.hidden || busy) return;
+      try {
+        const data = await callTool("app_get_live_threads", { repo: activeRepo.path });
+        const nextThreads = data?.liveThreads as ActiveRepoSnapshot["liveThreads"] | undefined;
+        if (nextThreads) {
+          setActiveRepo((prev) => (prev ? { ...prev, liveThreads: nextThreads } : prev));
+          setLastSyncedAt(new Date().toISOString());
+        }
+        if (storyTaskId) {
+          const detailData = await callTool("app_get_task_detail", {
+            repo: activeRepo.path,
+            taskId: storyTaskId,
+          });
+          if (detailData) setStoryDetail(detailData as unknown as TaskDetailPayload);
+        }
+      } catch {
+        // Silent background stream error.
+      }
+    }, threadIntervalMs);
+
+    // Full snapshot reconciliation poll (6s when active, 25s when idle)
+    const stateIntervalMs = isLive ? 6000 : 25000;
+    const stateTimer = window.setInterval(async () => {
+      if (document.hidden || busy) return;
+      try {
+        const data = await callTool("app_get_state", { repo: activeRepo.path, tab });
+        applyPayload(data, true);
+      } catch {
+        // Silent background poll failure; manual refresh remains available.
+      }
+    }, stateIntervalMs);
+
+    return () => {
+      window.clearInterval(threadTimer);
+      window.clearInterval(stateTimer);
+    };
+  }, [
+    activeRepo?.counts.activeTasks,
+    activeRepo?.liveThreads?.activeCount,
+    activeRepo?.path,
+    applyPayload,
+    busy,
+    callTool,
+    connected,
+    storyTaskId,
+    tab,
+  ]);
+
   useEffect(() => {
     gotToolPayloadRef.current = false;
-    const app = new App({ name: "pstack-factory", version: "0.3.0" }, {});
+    const app = new App({ name: "pstack-factory", version: "0.5.0" }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -524,6 +618,63 @@ function PstackFactoryApp() {
 
   const overviewStatus = activeRepo ? buildOverviewStatus(activeRepo) : null;
   const overviewHighlights = activeRepo ? buildOverviewHighlights(activeRepo) : [];
+  const activeStoryTask =
+    activeRepo && storyTaskId
+      ? activeRepo.tasks.find((t) => t.taskId === storyTaskId) ?? null
+      : null;
+
+  // Pick live / most recent AI threads to stream right on Overview
+  const liveStreamCards: Array<{
+    key: string;
+    roleLabel: string;
+    thread: LiveThreadSnapshot;
+    taskTitle: string | null;
+    taskId: string | null;
+  }> = [];
+  if (activeRepo?.liveThreads) {
+    if (activeRepo.liveThreads.coordinator) {
+      liveStreamCards.push({
+        key: `coord-${activeRepo.liveThreads.coordinator.conversationId}`,
+        roleLabel: "Coordinator",
+        thread: activeRepo.liveThreads.coordinator,
+        taskTitle: null,
+        taskId: null,
+      });
+    }
+    const taskTitleById = new Map(activeRepo.tasks.map((t) => [t.taskId, t.title]));
+    const seatNames: Record<Exclude<ThreadRole, "coordinator">, string> = {
+      builderA: "Builder A",
+      builderB: "Builder B",
+      reviewer1: "Reviewer 1",
+      reviewer2: "Reviewer 2",
+    };
+    const subThreads: Array<{
+      key: string;
+      roleLabel: string;
+      thread: LiveThreadSnapshot;
+      taskTitle: string | null;
+      taskId: string | null;
+    }> = [];
+    for (const [tid, bucket] of Object.entries(activeRepo.liveThreads.byTask)) {
+      for (const seat of ["builderA", "builderB", "reviewer1", "reviewer2"] as const) {
+        const th = bucket[seat];
+        if (!th) continue;
+        subThreads.push({
+          key: `${tid}-${seat}-${th.conversationId}`,
+          roleLabel: seatNames[seat],
+          thread: th,
+          taskTitle: taskTitleById.get(tid) ?? tid,
+          taskId: tid,
+        });
+      }
+    }
+    subThreads.sort((a, b) => {
+      if (a.thread.status === "running" && b.thread.status !== "running") return -1;
+      if (b.thread.status === "running" && a.thread.status !== "running") return 1;
+      return b.thread.lastActivityAt.localeCompare(a.thread.lastActivityAt);
+    });
+    liveStreamCards.push(...subThreads.slice(0, 4));
+  }
   const missingSetup: Array<{ id: string; label: string; hint: string; action: () => void; btn: string }> = activeRepo
     ? [
         ...(!activeRepo.principlesFile
@@ -579,13 +730,42 @@ function PstackFactoryApp() {
         <div className="pf-brand">
           <FactoryMark />
           <span className="pf-brand-title">pstack Factory</span>
-          <span className={`pf-live-dot ${connected ? "" : "idle"}`} title={connected ? "Connected" : "Connecting"} />
+          <span
+            className={`pf-live-dot ${connected ? (activeRepo?.counts.activeTasks || activeRepo?.liveThreads?.activeCount ? "active" : "") : "idle"}`}
+            title={
+              connected
+                ? activeRepo?.counts.activeTasks || activeRepo?.liveThreads?.activeCount
+                  ? "Streaming live (2s)"
+                  : "Connected"
+                : "Connecting"
+            }
+          />
           <span className="pf-sep" />
-          <span className="pf-mono pf-muted pf-branch-badge" title={activeRepo ? `${activeRepo.branch} @ ${activeRepo.mainSha}` : undefined}>
+          <span
+            className="pf-mono pf-muted pf-branch-badge"
+            title={
+              activeRepo
+                ? `${activeRepo.branch} @ ${activeRepo.headSha || activeRepo.mainSha}${
+                    activeRepo.aheadOfMain > 0
+                      ? ` (+${activeRepo.aheadOfMain} ahead of ${activeRepo.queue.mainBranch}@${activeRepo.mainSha})`
+                      : ""
+                  }`
+                : undefined
+            }
+          >
             {activeRepo
-              ? `${activeRepo.branch}@${activeRepo.mainSha}`
+              ? `${activeRepo.branch}@${activeRepo.headSha || activeRepo.mainSha}`
               : `${pstackHealth.checkedPstackSkills} skills ready`}
           </span>
+          <button
+            className="pf-btn sm ghost pf-refresh-compact"
+            disabled={busy}
+            onClick={() => void refresh(activeRepo?.path)}
+            title="Refresh (R)"
+            aria-label="Refresh"
+          >
+            ↻
+          </button>
         </div>
 
         <div className="pf-controls">
@@ -620,7 +800,7 @@ function PstackFactoryApp() {
             Sandbox
           </button>
           <button
-            className="pf-btn sm ghost"
+            className="pf-btn sm ghost pf-refresh-wide"
             disabled={busy}
             onClick={() => void refresh(activeRepo?.path)}
             title="Refresh (R)"
@@ -692,7 +872,7 @@ function PstackFactoryApp() {
         </div>
       </nav>
 
-      <main className="pf-main">
+      <main className="pf-main" ref={mainRef}>
         <div
           className="pf-container"
           key={tab}
@@ -738,244 +918,393 @@ function PstackFactoryApp() {
             </div>
           )}
 
-          {tab === "pipeline" && (
+          {activeStoryTask && activeRepo ? (
+            <TaskStoryView
+              repo={activeRepo}
+              task={activeStoryTask}
+              detail={storyDetail}
+              loading={storyLoading}
+              busy={busy}
+              onBack={() => setStoryTaskId(null)}
+              onSelectTask={(tid) => void openTaskStory(tid)}
+              onEnqueueTask={handleEnqueueTask}
+            />
+          ) : (
             <>
-              {!activeRepo ? (
+              {tab === "pipeline" && (
                 <>
-                  <div className="pf-empty-bar">
-                    <div>
-                      <div style={{ fontWeight: 600 }}>Safe, independently reviewed AI shipping</div>
-                      <div className="pf-muted" style={{ fontSize: 12 }}>
-                        Attach a git repository or load the sample project to see independent AI reviews, 3-OS release checks, and rule tests.
-                      </div>
-                    </div>
-                    <div className="pf-controls">
-                      <button className="pf-btn sm primary" disabled={busy} onClick={handleSandboxClick}>
-                        Try Sample Project
-                      </button>
-                      <button className="pf-btn sm" onClick={() => setAddRepoOpen(true)}>
-                        Attach Repo
-                      </button>
-                    </div>
-                  </div>
-                  <PipelineDiagram
-                    repo={null}
-                    pstackHealth={pstackHealth}
-                    onSelectTab={selectTab}
-                  />
-                </>
-              ) : (
-                <>
-                  {/* 1. Plain-English Status Hero */}
-                  {overviewStatus && (
-                    <div className={`pf-hero-status ${overviewStatus.tone}`}>
-                      <div className="pf-hero-copy">
-                        <div className="pf-hero-heading">
-                          <span className={`pf-dot ${overviewStatus.tone || "ok"}`} style={{ marginTop: 7 }} />
-                          <span className="pf-hero-title">{overviewStatus.headline}</span>
-                        </div>
-                        <div className="pf-muted">{overviewStatus.detail}</div>
-                      </div>
-                      <button
-                        className="pf-btn sm primary"
-                        onClick={() => selectTab(overviewStatus.ctaTab)}
-                      >
-                        {overviewStatus.ctaLabel}
-                      </button>
-                    </div>
-                  )}
-
-                  {/* 2. Four Plain Metrics with Human Context */}
-                  <div className="pf-metrics">
-                    <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
-                      <div className="pf-metric-val ok">{activeRepo.counts.landedCommits}</div>
-                      <div className="pf-metric-label">Shipped to {activeRepo.queue.mainBranch}</div>
-                      <div className="pf-metric-sub">
-                        {activeRepo.mainVerifiedByReceipt ? "Linux, macOS, Windows green" : "Verified batches"}
-                      </div>
-                    </button>
-                    <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
-                      <div className="pf-metric-val">{activeRepo.counts.pendingQueue}</div>
-                      <div className="pf-metric-label">Waiting to ship</div>
-                      <div className="pf-metric-sub">
-                        {activeRepo.counts.pendingQueue === 0 ? "Queue clear" : "Max 3 per test batch"}
-                      </div>
-                    </button>
-                    <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
-                      <div className={`pf-metric-val ${activeRepo.counts.evictedCommits > 0 ? "err" : ""}`}>
-                        {activeRepo.counts.evictedCommits}
-                      </div>
-                      <div className="pf-metric-label">Caught &amp; blocked</div>
-                      <div className="pf-metric-sub">
-                        {activeRepo.counts.evictedCommits === 0 ? "Zero broken commits" : "Isolated automatically"}
-                      </div>
-                    </button>
-                    <button className="pf-metric pf-metric-btn" onClick={() => selectTab("skills")}>
-                      <div className="pf-metric-val">{activeRepo.skillAbRuns.length}</div>
-                      <div className="pf-metric-label">Rule A/B tests</div>
-                      <div className="pf-metric-sub">
-                        {activeRepo.skillAbRuns.length === 0
-                          ? "None run yet"
-                          : `${activeRepo.counts.shippedSkills} kept · ${activeRepo.counts.droppedSkills} rejected`}
-                      </div>
-                    </button>
-                  </div>
-
-                  {/* 3. Plain-English Recent Outcomes */}
-                  <div className="pf-section">
-                    <div className="pf-section-head">
-                      <div>
-                        <h2 className="pf-section-title">What happened recently</h2>
-                        <div className="pf-section-sub">
-                          Plain summary of shipped work, blocked failures, and rule tests in {activeRepo.name}.
-                        </div>
-                      </div>
-                      <button className="pf-btn sm ghost" onClick={() => selectTab("trail")}>
-                        Full activity log →
-                      </button>
-                    </div>
-                    {overviewHighlights.length === 0 ? (
-                      <div className="pf-empty">
-                        <div style={{ fontWeight: 600 }}>No activity yet in {activeRepo.name}</div>
-                        <div className="pf-muted">Start an independently reviewed task to see results here.</div>
-                        <button className="pf-btn sm primary" onClick={() => selectTab("tasks")}>
-                          Start a reviewed task
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="pf-list">
-                        {overviewHighlights.map((item) => (
-                          <button
-                            key={item.id}
-                            className="pf-list-row pf-clickable-row"
-                            onClick={() => selectTab(item.tab)}
-                          >
-                            <div className="pf-row">
-                              <div className="pf-row-left">
-                                <span className={`pf-dot ${item.dotCls}`} />
-                                <span className={`pf-tag ${item.badgeCls}`}>{item.badge}</span>
-                                <span style={{ fontWeight: 600, color: "var(--fg)" }}>{item.title}</span>
-                              </div>
-                              {item.time && <span className="pf-mono pf-faint">{item.time}</span>}
-                            </div>
-                            <div className="pf-muted" style={{ textAlign: "left" }}>{item.subtitle}</div>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 4. Optional Setup Checklist (only shown when something is missing) */}
-                  {missingSetup.length > 0 && (
-                    <div className="pf-section">
-                      <div className="pf-section-head">
+                  {!activeRepo ? (
+                    <>
+                      <div className="pf-empty-bar">
                         <div>
-                          <h2 className="pf-section-title">Optional setup ({missingSetup.length} remaining)</h2>
-                          <div className="pf-section-sub">
-                            Guardrails and project rules that help AI models make better decisions automatically.
+                          <div style={{ fontWeight: 600 }}>Safe, independently reviewed AI shipping</div>
+                          <div className="pf-muted" style={{ fontSize: 12 }}>
+                            Attach a git repository or load the sample project to watch live AI threads, animated pipeline flow, and plain-language task stories.
                           </div>
                         </div>
-                      </div>
-                      <div className="pf-list">
-                        {missingSetup.map((step) => (
-                          <div key={step.id} className="pf-list-row" style={{ padding: "10px 14px" }}>
-                            <div className="pf-row">
-                              <div>
-                                <div style={{ fontWeight: 500 }}>{step.label}</div>
-                                <div className="pf-muted" style={{ fontSize: 12 }}>{step.hint}</div>
-                              </div>
-                              <button className="pf-btn sm" disabled={busy} onClick={step.action}>
-                                {step.btn}
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* 5. Collapsible Architecture Diagram ("How this works") */}
-                  <div className="pf-section">
-                    <div className="pf-section-head">
-                      <div>
-                        <h2 className="pf-section-title">How the pipeline works</h2>
-                        <div className="pf-section-sub">
-                          Interactive blueprint of parallel workstreams, blind 2x2 reviews, 3-OS release bisection, and rule A/B tests.
+                        <div className="pf-controls">
+                          <button className="pf-btn sm primary" disabled={busy} onClick={handleSandboxClick}>
+                            Try Sample Project
+                          </button>
+                          <button className="pf-btn sm" onClick={() => setAddRepoOpen(true)}>
+                            Attach Repo
+                          </button>
                         </div>
                       </div>
-                      <button
-                        className="pf-btn sm"
-                        aria-expanded={showDiagram}
-                        onClick={() => setShowDiagram((v) => !v)}
-                      >
-                        {showDiagram ? "Hide diagram" : "Show diagram"}
-                      </button>
-                    </div>
-                    {showDiagram && (
                       <PipelineDiagram
-                        repo={activeRepo}
+                        repo={null}
                         pstackHealth={pstackHealth}
                         onSelectTab={selectTab}
                       />
-                    )}
-                  </div>
+                    </>
+                  ) : (
+                    <>
+                      {/* 1. Plain-English Status Hero */}
+                      {overviewStatus && (
+                        <div className={`pf-hero-status ${overviewStatus.tone}`}>
+                          <div className="pf-hero-copy">
+                            <div className="pf-hero-heading">
+                              <span className={`pf-dot ${overviewStatus.tone || "ok"}`} style={{ marginTop: 7 }} />
+                              <span className="pf-hero-title">{overviewStatus.headline}</span>
+                            </div>
+                            <div className="pf-muted">{overviewStatus.detail}</div>
+                          </div>
+                          <button
+                            className="pf-btn sm primary"
+                            onClick={() => {
+                              const activeOrFirst =
+                                activeRepo.tasks.find((t) => t.stage === "building" || t.stage === "reviewing") ??
+                                activeRepo.tasks[0];
+                              if (overviewStatus.ctaTab === "tasks" && activeOrFirst) {
+                                void openTaskStory(activeOrFirst.taskId);
+                              } else {
+                                selectTab(overviewStatus.ctaTab);
+                              }
+                            }}
+                          >
+                            {overviewStatus.ctaLabel}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* 2. Live Animated Pipeline Canvas (Always visible by default) */}
+                      <div className="pf-section">
+                        <div className="pf-section-head">
+                          <div>
+                            <h2 className="pf-section-title">Live Factory Pipeline</h2>
+                            <div className="pf-section-sub">
+                              Watch work move through isolated builders, independent reviewers, and cross-OS checks. Click any stage or task to drill in.
+                            </div>
+                          </div>
+                          <button
+                            className="pf-btn sm ghost"
+                            aria-expanded={showDiagram}
+                            onClick={() => setShowDiagram((v) => !v)}
+                          >
+                            {showDiagram ? "Collapse" : "Show Live Pipeline"}
+                          </button>
+                        </div>
+                        {showDiagram && (
+                          <PipelineDiagram
+                            repo={activeRepo}
+                            pstackHealth={pstackHealth}
+                            onSelectTab={selectTab}
+                            onOpenTask={(tid) => void openTaskStory(tid)}
+                          />
+                        )}
+                      </div>
+
+                      {/* 3. Live Streaming AI Threads Strip */}
+                      {liveStreamCards.length > 0 && (
+                        <div className="pf-section">
+                          <div className="pf-section-head">
+                            <div>
+                              <h2 className="pf-section-title">
+                                Live &amp; Recent AI Threads ({liveStreamCards.length})
+                              </h2>
+                              <div className="pf-section-sub">
+                                Plain-language step stream directly from Coordinator, Builders, and Reviewers.
+                              </div>
+                            </div>
+                            {(activeRepo.liveThreads?.activeCount ?? 0) > 0 && (
+                              <span className="pf-tag warn">
+                                <span className="pf-dot warn" /> {activeRepo.liveThreads.activeCount} streaming live
+                              </span>
+                            )}
+                          </div>
+                          <div className="pf-stream-grid">
+                            {liveStreamCards.map((card) => {
+                              const isLive = card.thread.status === "running";
+                              return (
+                                <div key={card.key} className={`pf-thread-card ${isLive ? "live" : ""}`}>
+                                  <div className="pf-row">
+                                    <div className="pf-row-left" style={{ gap: 6 }}>
+                                      <span className={`pf-dot ${isLive ? "warn" : "ok"}`} />
+                                      <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                                        {card.roleLabel}
+                                      </span>
+                                      <span className={`pf-tag ${isLive ? "warn" : ""}`}>
+                                        {isLive ? "Live" : "Done"}
+                                      </span>
+                                    </div>
+                                    <span className="pf-mono pf-faint" style={{ fontSize: 10.5 }}>
+                                      {card.thread.shortId} · {formatShortTime(card.thread.lastActivityAt)}
+                                    </span>
+                                  </div>
+                                  {card.taskTitle && (
+                                    <div className="pf-muted" style={{ fontSize: 11.5 }}>
+                                      Task: <strong style={{ color: "var(--fg)" }}>{card.taskTitle}</strong>
+                                    </div>
+                                  )}
+                                  <div className="pf-thread-action">
+                                    {cleanPreviewText(card.thread.currentAction, 125)}
+                                  </div>
+                                  {card.thread.events.length > 0 && (
+                                    <div className="pf-thread-mini-feed">
+                                      {card.thread.events.slice(0, 3).map((ev, idx) => (
+                                        <div key={`${ev.ts}-${idx}`} className="pf-thread-mini-line">
+                                          <span className="pf-faint">›</span>
+                                          <span>{cleanPreviewText(ev.text, 92)}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                  <div className="pf-row" style={{ marginTop: "auto", paddingTop: 4 }}>
+                                    <span className="pf-mono pf-faint" style={{ fontSize: 10.5 }}>
+                                      {card.thread.model || "Antigravity"} · {card.thread.stepCount} steps
+                                    </span>
+                                    {card.taskId && (
+                                      <button
+                                        className="pf-btn sm ghost"
+                                        onClick={() => void openTaskStory(card.taskId!)}
+                                      >
+                                        Open Story →
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* 4. Four Plain Metrics with Human Context */}
+                      {activeRepo.counts.landedCommits === 0 &&
+                      activeRepo.counts.pendingQueue === 0 &&
+                      activeRepo.counts.evictedCommits === 0 &&
+                      activeRepo.tasks.length > 0 ? (
+                        <div className="pf-metrics">
+                          <button className="pf-metric pf-metric-btn" onClick={() => selectTab("tasks")}>
+                            <div className="pf-metric-val ok">{activeRepo.counts.approvedTasks}</div>
+                            <div className="pf-metric-label">Approved reviews</div>
+                            <div className="pf-metric-sub">
+                              {activeRepo.aheadOfMain > 0
+                                ? `+${activeRepo.aheadOfMain} commits on ${activeRepo.branch}`
+                                : "Passed 2 reviewers"}
+                            </div>
+                          </button>
+                          <button className="pf-metric pf-metric-btn" onClick={() => selectTab("tasks")}>
+                            <div className={`pf-metric-val ${activeRepo.counts.activeTasks > 0 ? "warn" : ""}`}>
+                              {activeRepo.counts.activeTasks}
+                            </div>
+                            <div className="pf-metric-label">Active now</div>
+                            <div className="pf-metric-sub">
+                              {activeRepo.counts.activeTasks > 0 ? "Building or in review" : "No active builds"}
+                            </div>
+                          </button>
+                          <button className="pf-metric pf-metric-btn" onClick={() => selectTab("tasks")}>
+                            <div className={`pf-metric-val ${activeRepo.counts.rejectedTasks > 0 ? "err" : ""}`}>
+                              {activeRepo.counts.rejectedTasks}
+                            </div>
+                            <div className="pf-metric-label">Needs revision</div>
+                            <div className="pf-metric-sub">Caught before shipping</div>
+                          </button>
+                          <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
+                            <div className="pf-metric-val">{activeRepo.counts.landedCommits}</div>
+                            <div className="pf-metric-label">Shipped to {activeRepo.queue.mainBranch}</div>
+                            <div className="pf-metric-sub">
+                              {activeRepo.counts.archivedTasks > 0
+                                ? `${activeRepo.counts.archivedTasks} archived`
+                                : "Release queue"}
+                            </div>
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="pf-metrics">
+                          <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
+                            <div className="pf-metric-val ok">{activeRepo.counts.landedCommits}</div>
+                            <div className="pf-metric-label">Shipped to {activeRepo.queue.mainBranch}</div>
+                            <div className="pf-metric-sub">
+                              {activeRepo.mainVerifiedByReceipt ? "Cross-OS verified" : "Verified batches"}
+                            </div>
+                          </button>
+                          <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
+                            <div className="pf-metric-val">{activeRepo.counts.pendingQueue}</div>
+                            <div className="pf-metric-label">Waiting to ship</div>
+                            <div className="pf-metric-sub">
+                              {activeRepo.counts.pendingQueue === 0 ? "Queue clear" : "Max 3 per test batch"}
+                            </div>
+                          </button>
+                          <button className="pf-metric pf-metric-btn" onClick={() => selectTab("queue")}>
+                            <div className={`pf-metric-val ${activeRepo.counts.evictedCommits > 0 ? "err" : ""}`}>
+                              {activeRepo.counts.evictedCommits}
+                            </div>
+                            <div className="pf-metric-label">Caught &amp; blocked</div>
+                            <div className="pf-metric-sub">
+                              {activeRepo.counts.evictedCommits === 0 ? "Zero broken commits" : "Isolated automatically"}
+                            </div>
+                          </button>
+                          <button className="pf-metric pf-metric-btn" onClick={() => selectTab("skills")}>
+                            <div className="pf-metric-val">{activeRepo.skillAbRuns.length}</div>
+                            <div className="pf-metric-label">Rule A/B tests</div>
+                            <div className="pf-metric-sub">
+                              {activeRepo.skillAbRuns.length === 0
+                                ? "None run yet"
+                                : `${activeRepo.counts.shippedSkills} kept · ${activeRepo.counts.droppedSkills} rejected`}
+                            </div>
+                          </button>
+                        </div>
+                      )}
+
+                      {/* 5. Plain-English Recent Outcomes (clickable straight into Task Story!) */}
+                      <div className="pf-section">
+                        <div className="pf-section-head">
+                          <div>
+                            <h2 className="pf-section-title">What happened recently</h2>
+                            <div className="pf-section-sub">
+                              Click any task below to open its plain-language story and AI thread replay.
+                            </div>
+                          </div>
+                          <button className="pf-btn sm ghost" onClick={() => selectTab("trail")}>
+                            Full activity log →
+                          </button>
+                        </div>
+                        {overviewHighlights.length === 0 ? (
+                          <div className="pf-empty">
+                            <div style={{ fontWeight: 600 }}>No activity yet in {activeRepo.name}</div>
+                            <div className="pf-muted">Start an independently reviewed task to see results here.</div>
+                            <button className="pf-btn sm primary" onClick={() => selectTab("tasks")}>
+                              Start a reviewed task
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="pf-list">
+                            {overviewHighlights.map((item) => (
+                              <button
+                                key={item.id}
+                                className="pf-list-row pf-clickable-row"
+                                onClick={() => {
+                                  if (item.id.startsWith("task-")) {
+                                    void openTaskStory(item.id.slice(5));
+                                  } else {
+                                    selectTab(item.tab);
+                                  }
+                                }}
+                              >
+                                <div className="pf-row">
+                                  <div className="pf-row-left">
+                                    <span className={`pf-dot ${item.dotCls}`} />
+                                    <span className={`pf-tag ${item.badgeCls}`}>{item.badge}</span>
+                                    <span style={{ fontWeight: 600, color: "var(--fg)" }}>{item.title}</span>
+                                  </div>
+                                  {item.time && <span className="pf-mono pf-faint">{item.time}</span>}
+                                </div>
+                                <div className="pf-muted" style={{ textAlign: "left" }}>{item.subtitle}</div>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 6. Optional Setup Checklist (only shown when something is missing) */}
+                      {missingSetup.length > 0 && (
+                        <div className="pf-section">
+                          <div className="pf-section-head">
+                            <div>
+                              <h2 className="pf-section-title">Optional setup ({missingSetup.length} remaining)</h2>
+                              <div className="pf-section-sub">
+                                Guardrails and project rules that help AI models make better decisions automatically.
+                              </div>
+                            </div>
+                          </div>
+                          <div className="pf-list">
+                            {missingSetup.map((step) => (
+                              <div key={step.id} className="pf-list-row" style={{ padding: "10px 14px" }}>
+                                <div className="pf-row">
+                                  <div>
+                                    <div style={{ fontWeight: 500 }}>{step.label}</div>
+                                    <div className="pf-muted" style={{ fontSize: 12 }}>{step.hint}</div>
+                                  </div>
+                                  <button className="pf-btn sm" disabled={busy} onClick={step.action}>
+                                    {step.btn}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </>
               )}
+
+              {tab === "tasks" &&
+                (activeRepo ? (
+                  <TasksPanel
+                    repo={activeRepo}
+                    canMessage={canMessage}
+                    busy={busy}
+                    onDispatchPrompt={dispatchPrompt}
+                    onInitTask={handleInitTask}
+                    onInspectTask={handleInspectTask}
+                    onOpenTaskStory={(tid) => void openTaskStory(tid)}
+                    onEnqueueTask={handleEnqueueTask}
+                    onValidateSeats={handleValidateSeats}
+                  />
+                ) : (
+                  renderEmptyRepoCta()
+                ))}
+
+              {tab === "queue" &&
+                (activeRepo ? (
+                  <QueuePanel
+                    repo={activeRepo}
+                    canMessage={canMessage}
+                    busy={busy}
+                    onInitQueue={handleInitQueue}
+                    onInstallTemplates={handleInstallTemplates}
+                    onDispatchPrompt={dispatchPrompt}
+                  />
+                ) : (
+                  renderEmptyRepoCta()
+                ))}
+
+              {tab === "skills" &&
+                (activeRepo ? (
+                  <SkillsPanel
+                    repo={activeRepo}
+                    pstackHealth={pstackHealth}
+                    canMessage={canMessage}
+                    busy={busy}
+                    onOpenFile={openFileInHost}
+                    onBootstrapDocs={handleBootstrapDocs}
+                    onDispatchPrompt={dispatchPrompt}
+                    onCheckBlinding={handleCheckBlinding}
+                  />
+                ) : (
+                  renderEmptyRepoCta()
+                ))}
+
+              {tab === "trail" &&
+                (activeRepo ? (
+                  <TrailPanel repo={activeRepo} />
+                ) : (
+                  renderEmptyRepoCta()
+                ))}
             </>
           )}
-
-          {tab === "tasks" &&
-            (activeRepo ? (
-              <TasksPanel
-                repo={activeRepo}
-                canMessage={canMessage}
-                busy={busy}
-                onDispatchPrompt={dispatchPrompt}
-                onInitTask={handleInitTask}
-                onInspectTask={handleInspectTask}
-                onEnqueueTask={handleEnqueueTask}
-                onValidateSeats={handleValidateSeats}
-              />
-            ) : (
-              renderEmptyRepoCta()
-            ))}
-
-          {tab === "queue" &&
-            (activeRepo ? (
-              <QueuePanel
-                repo={activeRepo}
-                canMessage={canMessage}
-                busy={busy}
-                onInitQueue={handleInitQueue}
-                onInstallTemplates={handleInstallTemplates}
-                onDispatchPrompt={dispatchPrompt}
-              />
-            ) : (
-              renderEmptyRepoCta()
-            ))}
-
-          {tab === "skills" &&
-            (activeRepo ? (
-              <SkillsPanel
-                repo={activeRepo}
-                pstackHealth={pstackHealth}
-                canMessage={canMessage}
-                busy={busy}
-                onOpenFile={openFileInHost}
-                onBootstrapDocs={handleBootstrapDocs}
-                onDispatchPrompt={dispatchPrompt}
-                onCheckBlinding={handleCheckBlinding}
-              />
-            ) : (
-              renderEmptyRepoCta()
-            ))}
-
-          {tab === "trail" &&
-            (activeRepo ? (
-              <TrailPanel repo={activeRepo} />
-            ) : (
-              renderEmptyRepoCta()
-            ))}
         </div>
       </main>
 
@@ -987,8 +1316,8 @@ function PstackFactoryApp() {
         <span className="pf-mono">
           {pstackHealth.ok
             ? `${pstackHealth.checkedPstackSkills} skills active`
-            : "pstack check failed"}{" "}
-          · independent review · 3-OS checks
+            : "pstack check failed"}
+          {lastSyncedAt ? ` · synced ${formatShortTime(lastSyncedAt)}` : " · independent review · 3-OS checks"}
         </span>
       </footer>
     </div>

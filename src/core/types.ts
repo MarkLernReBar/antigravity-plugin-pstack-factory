@@ -2,6 +2,29 @@ export type FactoryTab = "pipeline" | "tasks" | "queue" | "skills" | "trail";
 
 export type EngineKind = "coordinator" | "feature" | "performance";
 
+export type ThreadRole = "coordinator" | "builderA" | "builderB" | "reviewer1" | "reviewer2";
+
+export interface LiveThreadEvent {
+  ts: string;
+  kind: "focus" | "command" | "edit" | "read" | "agent" | "message" | "update" | "thought" | "running" | "error";
+  text: string;
+}
+
+export interface LiveThreadSnapshot {
+  conversationId: string;
+  shortId: string;
+  role: ThreadRole;
+  taskId: string | null;
+  model: string;
+  status: "running" | "completed" | "idle";
+  currentAction: string;
+  stepCount: number;
+  startedAt: string;
+  lastActivityAt: string;
+  filesTouched: string[];
+  events: LiveThreadEvent[];
+}
+
 export interface PstackHealth {
   ok: boolean;
   checkedFactorySkills: number;
@@ -53,8 +76,18 @@ export interface ReviewerSummary {
   model: string;
   status: string;
   score: number;
+  scoreScale: 10 | 100;
   commandsCount: number;
   blockingCount: number;
+}
+
+export interface TaskLiveProgress {
+  builderACommitted: boolean;
+  builderBCommitted: boolean | null;
+  reviewer1Done: boolean;
+  reviewer2Done: boolean;
+  lastActivityAt: string;
+  workspacesPresent: boolean;
 }
 
 export interface TaskSnapshot {
@@ -66,9 +99,24 @@ export interface TaskSnapshot {
   seats: SeatMap;
   seatsValid: boolean;
   createdAt: string;
-  stage: "building" | "reviewing" | "admitted" | "queued" | "landed" | "evicted" | "rejected";
+  stage:
+    | "building"
+    | "reviewing"
+    | "admitted"
+    | "queued"
+    | "landed"
+    | "evicted"
+    | "rejected"
+    | "archived";
   hasPacket: boolean;
   hasAdmission: boolean;
+  parentTaskId: string | null;
+  chainKey: string;
+  attemptNumber: number;
+  chainSize: number;
+  reconciledFromLog: boolean;
+  liveProgress: TaskLiveProgress | null;
+  blockingSummary: string[];
   winnerSeat: string | null;
   winningSubmission: string | null;
   commitSha: string | null;
@@ -98,6 +146,7 @@ export interface ReviewerVerdictDetail {
     {
       status: string;
       score: number;
+      scoreScale: 10 | 100;
       commandsRun: string[];
       blockingFindings: string[];
       notes: string;
@@ -108,10 +157,19 @@ export interface ReviewerVerdictDetail {
 export interface TaskDetailPayload {
   taskId: string;
   brief: string;
+  plainGoal: string;
+  reconciledNote: string | null;
+  workspacesPruned: boolean;
   submissions: TaskSubmissionDetail[];
   verdicts: {
     reviewer1: ReviewerVerdictDetail | null;
     reviewer2: ReviewerVerdictDetail | null;
+  };
+  threads: {
+    builderA: LiveThreadSnapshot | null;
+    builderB: LiveThreadSnapshot | null;
+    reviewer1: LiveThreadSnapshot | null;
+    reviewer2: LiveThreadSnapshot | null;
   };
 }
 
@@ -135,11 +193,12 @@ export interface LandedBatch {
   batchId: string;
   landingSha: string;
   baseMainSha: string;
+  requiredPlatforms?: string[];
   commits: Array<{ taskId: string; engine: EngineKind; sourceSha: string; patchId: string }>;
   osResults: {
-    linux: OsVerdict;
-    macos: OsVerdict;
-    windows: OsVerdict;
+    linux?: OsVerdict;
+    macos?: OsVerdict;
+    windows?: OsVerdict;
   };
   landedAt: string;
 }
@@ -157,6 +216,7 @@ export interface RejectedQueueItem {
 export interface QueueSnapshot {
   initialized: boolean;
   mainBranch: string;
+  requiredPlatforms: string[];
   maxBatchSize: number;
   batchesRun: number;
   pending: PendingQueueItem[];
@@ -204,7 +264,9 @@ export interface ActiveRepoSnapshot {
   isGitRepo: boolean;
   isDemo: boolean;
   branch: string;
+  headSha: string;
   mainSha: string;
+  aheadOfMain: number;
   mainVerifiedByReceipt: boolean;
   hasPrePushHook: boolean;
   hasCustomPrePushHook: boolean;
@@ -215,6 +277,11 @@ export interface ActiveRepoSnapshot {
   referenceCaseCount: number;
   goals: GoalRow[];
   tasks: TaskSnapshot[];
+  liveThreads: {
+    coordinator: LiveThreadSnapshot | null;
+    byTask: Record<string, Partial<Record<Exclude<ThreadRole, "coordinator">, LiveThreadSnapshot>>>;
+    activeCount: number;
+  };
   queue: QueueSnapshot;
   skillAbRuns: SkillAbSnapshot[];
   decisions: DecisionRow[];
@@ -222,6 +289,10 @@ export interface ActiveRepoSnapshot {
     coordinatorTasks: number;
     featureTasks: number;
     performanceTasks: number;
+    activeTasks: number;
+    approvedTasks: number;
+    rejectedTasks: number;
+    archivedTasks: number;
     pendingQueue: number;
     landedCommits: number;
     evictedCommits: number;

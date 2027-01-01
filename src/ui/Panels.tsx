@@ -1,21 +1,45 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   ActiveRepoSnapshot,
   EngineKind,
   PstackHealth,
   TaskDetailPayload,
+  TaskSnapshot,
 } from "../core/types.js";
 import {
+  cleanPreviewText,
+  formatElapsed,
   formatEngineLabel,
+  formatLiveProgressText,
   formatModelName,
   formatPhaseLabel,
   formatResultBadge,
+  formatReviewerBrief,
+  formatScore,
   formatShortTime,
   formatTaskStage,
   humanizeSlug,
+  isKnownPhase,
 } from "./humanize.js";
 
 const SLUG_RX = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+function InlineRichText({ text }: { text: string }) {
+  const parts = text.split(/(`[^`]+`)/g);
+  return (
+    <>
+      {parts.map((part, idx) =>
+        part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+          <code key={idx} className="pf-code-inline">
+            {part.slice(1, -1)}
+          </code>
+        ) : (
+          <span key={idx}>{part}</span>
+        ),
+      )}
+    </>
+  );
+}
 
 /* ---------- Reviews (Blind 2x2 Gate) ---------- */
 
@@ -34,6 +58,7 @@ interface TasksPanelProps {
     briefText: string;
   }) => Promise<boolean>;
   onInspectTask: (taskId: string) => Promise<TaskDetailPayload | null>;
+  onOpenTaskStory?: (taskId: string) => void;
   onEnqueueTask: (taskId: string) => void;
   onValidateSeats: (seats: {
     builderA: string;
@@ -50,6 +75,7 @@ export function TasksPanel({
   onDispatchPrompt,
   onInitTask,
   onInspectTask,
+  onOpenTaskStory,
   onEnqueueTask,
   onValidateSeats,
 }: TasksPanelProps) {
@@ -66,6 +92,71 @@ export function TasksPanel({
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [taskDetail, setTaskDetail] = useState<TaskDetailPayload | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+
+  const [stageFilter, setStageFilter] = useState<
+    "all" | "active" | "admitted" | "rejected" | "archived"
+  >("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [groupChains, setGroupChains] = useState(true);
+  const [expandedChains, setExpandedChains] = useState<Record<string, boolean>>({});
+
+  const hasRetryChains = useMemo(
+    () => repo.tasks.some((t) => t.chainSize > 1),
+    [repo.tasks],
+  );
+
+  const stageCounts = useMemo(() => {
+    let active = 0;
+    let admitted = 0;
+    let rejected = 0;
+    let archived = 0;
+    for (const t of repo.tasks) {
+      if (t.stage === "building" || t.stage === "reviewing") active += 1;
+      else if (t.stage === "admitted" || t.stage === "queued" || t.stage === "landed") admitted += 1;
+      else if (t.stage === "rejected" || t.stage === "evicted") rejected += 1;
+      else if (t.stage === "archived") archived += 1;
+    }
+    return { all: repo.tasks.length, active, admitted, rejected, archived };
+  }, [repo.tasks]);
+
+  const filteredTasks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return repo.tasks.filter((t) => {
+      if (stageFilter === "active" && t.stage !== "building" && t.stage !== "reviewing") return false;
+      if (
+        stageFilter === "admitted" &&
+        t.stage !== "admitted" &&
+        t.stage !== "queued" &&
+        t.stage !== "landed"
+      ) {
+        return false;
+      }
+      if (stageFilter === "rejected" && t.stage !== "rejected" && t.stage !== "evicted") return false;
+      if (stageFilter === "archived" && t.stage !== "archived") return false;
+      if (!q) return true;
+      return `${t.taskId} ${t.title} ${t.summary} ${t.blockingSummary.join(" ")}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [repo.tasks, searchQuery, stageFilter]);
+
+  const displayItems = useMemo(() => {
+    if (!groupChains || searchQuery.trim() || stageFilter !== "all") {
+      return filteredTasks.map((t) => ({ primary: t, priorAttempts: [] as TaskSnapshot[] }));
+    }
+    const grouped = new Map<string, TaskSnapshot[]>();
+    for (const t of filteredTasks) {
+      const list = grouped.get(t.chainKey) ?? [];
+      list.push(t);
+      grouped.set(t.chainKey, list);
+    }
+    const out: Array<{ primary: TaskSnapshot; priorAttempts: TaskSnapshot[] }> = [];
+    for (const list of grouped.values()) {
+      const [latest, ...rest] = list;
+      if (latest) out.push({ primary: latest, priorAttempts: rest });
+    }
+    return out;
+  }, [filteredTasks, groupChains, searchQuery, stageFilter]);
 
   const trimmedTaskId = taskId.trim();
   const slugValid = SLUG_RX.test(trimmedTaskId) && trimmedTaskId !== "." && trimmedTaskId !== "..";
@@ -255,203 +346,419 @@ export function TasksPanel({
           <div className="pf-muted">Start a task above or load the sample project from the header.</div>
         </div>
       ) : (
-        <div className="pf-list">
-          {repo.tasks.map((task) => {
-            const isExpanded = expandedTaskId === task.taskId;
-            const stageInfo = formatTaskStage(task.stage);
-            const r1 = task.reviewers.reviewer1;
-            const r2 = task.reviewers.reviewer2;
-            const winnerLabel =
-              task.winnerSeat === "builderA"
-                ? `Builder A (${formatModelName(task.seats.builderA)}) won`
-                : task.winnerSeat === "builderB"
-                  ? `Builder B (${formatModelName(task.seats.builderB)}) won`
-                  : null;
-            return (
-              <div key={task.taskId} className="pf-list-row">
-                <div className="pf-row">
-                  <div className="pf-row-left">
-                    <span className={`pf-dot ${task.engine}`} />
-                    <span style={{ fontWeight: 600, color: "var(--fg)", fontSize: 13.5 }}>
-                      {task.title}
-                    </span>
-                    <span className={`pf-tag ${stageInfo.cls}`}>{stageInfo.label}</span>
-                    <span className="pf-tag">{formatEngineLabel(task.engine)}</span>
-                    {!task.seatsValid && <span className="pf-tag err">model rule violated</span>}
-                  </div>
-                  <div className="pf-controls">
-                    <span className="pf-mono pf-faint">{formatShortTime(task.createdAt)}</span>
-                    <button
-                      className="pf-btn sm ghost"
-                      aria-expanded={isExpanded}
-                      onClick={() => void toggleInspect(task.taskId)}
+        <>
+          <div className="pf-filter-bar">
+            <div className="pf-controls">
+              {(
+                [
+                  ["all", "All", stageCounts.all],
+                  ["active", "Active", stageCounts.active],
+                  ["admitted", "Approved", stageCounts.admitted],
+                  ["rejected", "Needs revision", stageCounts.rejected],
+                  ["archived", "Archived", stageCounts.archived],
+                ] as const
+              )
+                .filter(([key, , count]) => key === "all" || count > 0)
+                .map(([key, label, count]) => (
+                  <button
+                    key={key}
+                    className={`pf-chip ${stageFilter === key ? "active" : ""}`}
+                    onClick={() => setStageFilter(key)}
+                  >
+                    {label} <span className="pf-mono">{count}</span>
+                  </button>
+                ))}
+            </div>
+            <div className="pf-controls">
+              <input
+                className="pf-input"
+                aria-label="Search reviews"
+                placeholder="Filter tasks..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {hasRetryChains && stageFilter === "all" && !searchQuery.trim() && (
+                <button
+                  className={`pf-btn sm ${groupChains ? "" : "ghost"}`}
+                  aria-pressed={groupChains}
+                  onClick={() => setGroupChains((v) => !v)}
+                >
+                  {groupChains ? "Grouped retries" : "Flat list"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {displayItems.length === 0 ? (
+            <div className="pf-muted">No tasks match this filter.</div>
+          ) : (
+            <div className="pf-list">
+              {displayItems.map(({ primary: task, priorAttempts }) => {
+                const renderTaskCard = (t: TaskSnapshot, nested = false) => {
+                  const isExpanded = expandedTaskId === t.taskId;
+                  const stageInfo = formatTaskStage(t.stage);
+                  const r1 = t.reviewers.reviewer1;
+                  const r2 = t.reviewers.reviewer2;
+                  const winnerLabel =
+                    t.winnerSeat === "builderA"
+                      ? `Builder A (${formatModelName(t.seats.builderA)}) won`
+                      : t.winnerSeat === "builderB"
+                        ? `Builder B (${formatModelName(t.seats.builderB)}) won`
+                        : null;
+                  const chainOpen = Boolean(expandedChains[t.chainKey]);
+                  const elapsed =
+                    t.stage === "building" || t.stage === "reviewing"
+                      ? formatElapsed(t.createdAt)
+                      : "";
+
+                  return (
+                    <div
+                      key={t.taskId}
+                      className={`pf-list-row ${nested ? "pf-chain-nested" : ""}`}
                     >
-                      {isExpanded ? "Hide Details" : "Inspect"}
-                    </button>
-                    {task.stage === "admitted" && (
-                      <button className="pf-btn sm primary" disabled={busy} onClick={() => onEnqueueTask(task.taskId)}>
-                        Add to Queue
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {task.summary && <div className="pf-muted">{task.summary}</div>}
-
-                {/* Plain-English Verdict Summary */}
-                <div className="pf-verdict-strip">
-                  {r1 && r2 ? (
-                    <span>
-                      Approved by 2 independent reviewers ({r1.score}/10 and {r2.score}/10 ·{" "}
-                      {r1.commandsCount + r2.commandsCount} checks run)
-                      {winnerLabel ? ` · ${winnerLabel}` : ""}
-                    </span>
-                  ) : (
-                    <span>{stageInfo.explanation}</span>
-                  )}
-                  <span className="pf-mono pf-faint">
-                    {task.taskId}{task.commitSha ? ` · ${task.commitSha}` : ""}
-                  </span>
-                </div>
-
-                {isExpanded && (
-                  <div className="pf-detail-drawer">
-                    {/* Model Assignment & Isolation Grid */}
-                    <div>
-                      <div className="pf-detail-label">Four-Model Isolation Map</div>
-                      <div className="pf-wall-grid">
-                        <div className="pf-seat-col">
-                          <div className="pf-seat-line">
-                            <span className="pf-seat-role">Builder A</span>
-                            <span className="pf-mono">
-                              {formatModelName(task.seats.builderA)}
-                              {task.winnerSeat === "builderA" ? " · selected" : ""}
+                      <div className="pf-row">
+                        <div className="pf-row-left">
+                          <span className={`pf-dot ${t.engine}`} />
+                          {onOpenTaskStory ? (
+                            <button
+                              className="pf-task-title-btn"
+                              onClick={() => onOpenTaskStory(t.taskId)}
+                            >
+                              {t.title}
+                            </button>
+                          ) : (
+                            <span style={{ fontWeight: 600, color: "var(--fg)", fontSize: 13.5 }}>
+                              {t.title}
                             </span>
-                          </div>
-                          <div className="pf-wall-divider" title="Builder A and Builder B work in separate isolated clones">
-                            <span className="pf-wall-label">isolated · cannot see each other</span>
-                          </div>
-                          <div className="pf-seat-line">
-                            <span className="pf-seat-role">Builder B</span>
-                            <span className="pf-mono">
-                              {formatModelName(task.seats.builderB)}
-                              {task.winnerSeat === "builderB" ? " · selected" : ""}
+                          )}
+                          <span className={`pf-tag ${stageInfo.cls}`}>{stageInfo.label}</span>
+                          <span className="pf-tag">{formatEngineLabel(t.engine)}</span>
+                          {Object.keys(repo.liveThreads?.byTask?.[t.taskId] ?? {}).length > 0 && (
+                            <span
+                              className={`pf-tag ${
+                                Object.values(repo.liveThreads?.byTask?.[t.taskId] ?? {}).some(
+                                  (th) => th?.status === "running",
+                                )
+                                  ? "warn"
+                                  : ""
+                              }`}
+                            >
+                              {Object.keys(repo.liveThreads?.byTask?.[t.taskId] ?? {}).length} threads
                             </span>
-                          </div>
+                          )}
+                          {!nested && priorAttempts.length > 0 && (
+                            <button
+                              className="pf-tag pf-chain-btn"
+                              aria-expanded={chainOpen}
+                              onClick={() =>
+                                setExpandedChains((prev) => ({
+                                  ...prev,
+                                  [t.chainKey]: !prev[t.chainKey],
+                                }))
+                              }
+                            >
+                              {priorAttempts.length + 1} attempts {chainOpen ? "▴" : "▾"}
+                            </button>
+                          )}
+                          {elapsed && (
+                            <span className="pf-tag warn">{elapsed} elapsed</span>
+                          )}
+                          {!t.seatsValid && <span className="pf-tag err">model rule violated</span>}
                         </div>
-
-                        <div className="pf-cross-arrow">
-                          <span className="pf-arrow-h">reviewed by →</span>
-                          <span className="pf-arrow-v">↓ reviewed by</span>
-                        </div>
-
-                        <div className="pf-seat-col" style={{ justifyContent: "space-between" }}>
-                          <div className="pf-seat-line">
-                            <span className="pf-seat-role">Reviewer 1</span>
-                            <span className="pf-mono">
-                              {formatModelName(task.seats.reviewer1)}
-                              {r1 ? ` · ${r1.score}/10 (${r1.commandsCount} checks)` : ""}
-                            </span>
-                          </div>
-                          <div className="pf-seat-line">
-                            <span className="pf-seat-role">Reviewer 2</span>
-                            <span className="pf-mono">
-                              {formatModelName(task.seats.reviewer2)}
-                              {r2 ? ` · ${r2.score}/10 (${r2.commandsCount} checks)` : ""}
-                            </span>
-                          </div>
+                        <div className="pf-controls">
+                          <span className="pf-mono pf-faint">{formatShortTime(t.createdAt)}</span>
+                          {onOpenTaskStory && (
+                            <button
+                              className="pf-btn sm"
+                              onClick={() => onOpenTaskStory(t.taskId)}
+                            >
+                              Open Story →
+                            </button>
+                          )}
+                          <button
+                            className="pf-btn sm ghost"
+                            aria-expanded={isExpanded}
+                            onClick={() => void toggleInspect(t.taskId)}
+                          >
+                            {isExpanded ? "Hide Quick" : "Quick View"}
+                          </button>
+                          {t.stage === "admitted" && t.hasAdmission && (
+                            <button
+                              className="pf-btn sm primary"
+                              disabled={busy}
+                              onClick={() => onEnqueueTask(t.taskId)}
+                            >
+                              Add to Queue
+                            </button>
+                          )}
                         </div>
                       </div>
-                    </div>
 
-                    {loadingDetail ? (
-                      <div className="pf-muted">Loading task details...</div>
-                    ) : taskDetail ? (
-                      <>
-                        {taskDetail.brief && (
-                          <div>
-                            <div className="pf-detail-label">Specification</div>
-                            <pre className="pf-diff-pre">{taskDetail.brief.trim()}</pre>
-                          </div>
+                      {t.summary && (
+                        <div className="pf-muted">
+                          <InlineRichText text={t.summary} />
+                        </div>
+                      )}
+
+                      {/* Live per-seat progress pills for active tasks */}
+                      {t.liveProgress && (
+                        <div className="pf-live-seats">
+                          <span className={`pf-seat-pill ${t.liveProgress.builderACommitted ? "ok" : "warn"}`}>
+                            Builder A {t.liveProgress.builderACommitted ? "✓ committed" : "working"}
+                          </span>
+                          {t.liveProgress.builderBCommitted !== null && (
+                            <span className={`pf-seat-pill ${t.liveProgress.builderBCommitted ? "ok" : "warn"}`}>
+                              Builder B {t.liveProgress.builderBCommitted ? "✓ committed" : "working"}
+                            </span>
+                          )}
+                          {t.stage === "reviewing" && (
+                            <>
+                              <span className={`pf-seat-pill ${t.liveProgress.reviewer1Done ? "ok" : "warn"}`}>
+                                Reviewer 1 {t.liveProgress.reviewer1Done ? "✓ done" : "checking"}
+                              </span>
+                              <span className={`pf-seat-pill ${t.liveProgress.reviewer2Done ? "ok" : "warn"}`}>
+                                Reviewer 2 {t.liveProgress.reviewer2Done ? "✓ done" : "checking"}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Plain-English Verdict Summary */}
+                      <div className="pf-verdict-strip">
+                        {t.stage === "admitted" || t.stage === "landed" || t.stage === "queued" ? (
+                          r1 && r2 ? (
+                            <span>
+                              Approved by 2 independent reviewers ({formatScore(r1.score, r1.scoreScale)} and{" "}
+                              {formatScore(r2.score, r2.scoreScale)} · {r1.commandsCount + r2.commandsCount} checks)
+                              {winnerLabel ? ` · ${winnerLabel}` : ""}
+                            </span>
+                          ) : (
+                            <span>
+                              {t.reconciledFromLog
+                                ? "Approved by both independent reviewers (recorded in activity log; workspace pruned)."
+                                : stageInfo.explanation}
+                            </span>
+                          )
+                        ) : t.stage === "rejected" ? (
+                          <span>
+                            {r1 || r2
+                              ? [
+                                  formatReviewerBrief("Reviewer 1", r1),
+                                  formatReviewerBrief("Reviewer 2", r2),
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")
+                              : t.reconciledFromLog
+                                ? "Rejected by independent review (recorded in activity log; workspace pruned)."
+                                : stageInfo.explanation}
+                          </span>
+                        ) : (
+                          <span>{formatLiveProgressText(t)}</span>
                         )}
+                        <span className="pf-mono pf-faint">
+                          {t.taskId}
+                          {t.commitSha ? ` · ${t.commitSha}` : ""}
+                        </span>
+                      </div>
 
-                        {(taskDetail.verdicts.reviewer1 || taskDetail.verdicts.reviewer2) && (
-                          <div>
-                            <div className="pf-detail-label">Reviewer Reports</div>
-                            <div className="pf-grid-2">
-                              {(["reviewer1", "reviewer2"] as const).map((seat) => {
-                                const rev = taskDetail.verdicts[seat];
-                                if (!rev) return null;
-                                return (
-                                  <div key={seat} className="pf-seat-col">
-                                    <div className="pf-row">
-                                      <span style={{ fontWeight: 600 }}>
-                                        {seat === "reviewer1" ? "Reviewer 1" : "Reviewer 2"}
-                                      </span>
-                                      <span className="pf-mono pf-muted">{formatModelName(rev.model)}</span>
-                                    </div>
-                                    {Object.entries(rev.submissions).map(([label, sub]) => (
-                                      <div key={label} className="pf-verdict-entry">
-                                        <div className="pf-row">
-                                          <span className="pf-mono">{label}</span>
-                                          <span className={`pf-tag ${sub.status === "PASS" ? "ok" : "err"}`}>
-                                            {sub.status === "PASS" ? "Approved" : "Rejected"} · {sub.score}/10
-                                          </span>
-                                        </div>
-                                        {sub.commandsRun.length > 0 && (
-                                          <div className="pf-mono pf-muted">
-                                            Checks run: {sub.commandsRun.join("; ")}
-                                          </div>
-                                        )}
-                                        {sub.blockingFindings.length > 0 && (
-                                          <div className="pf-tag err pf-tag-wrap">
-                                            Issues: {sub.blockingFindings.join(" | ")}
-                                          </div>
-                                        )}
-                                        {sub.notes && <div className="pf-muted">{sub.notes}</div>}
-                                      </div>
-                                    ))}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
+                      {t.stage === "rejected" && t.blockingSummary.length > 0 && !isExpanded && (
+                        <div className="pf-finding-preview">
+                          <span className="pf-tag err">Blocking</span>
+                          <span className="pf-muted">
+                            {cleanPreviewText(t.blockingSummary[0]!, 165)}
+                          </span>
+                        </div>
+                      )}
 
-                        {taskDetail.submissions.length > 0 && (
+                      {isExpanded && (
+                        <div className="pf-detail-drawer">
                           <div>
-                            <div className="pf-detail-label">Code Submissions</div>
-                            {taskDetail.submissions.map((sub) => (
-                              <div key={sub.label} className="pf-verdict-entry">
-                                <div className="pf-row">
-                                  <span className="pf-mono" style={{ fontWeight: 600 }}>
-                                    {sub.label} · {sub.commitSha.slice(0, 10)} ({sub.commitCount}{" "}
-                                    {sub.commitCount === 1 ? "commit" : "commits"})
+                            <div className="pf-detail-label">Four-Model Isolation Map</div>
+                            <div className="pf-wall-grid">
+                              <div className="pf-seat-col">
+                                <div className="pf-seat-line">
+                                  <span className="pf-seat-role">Builder A</span>
+                                  <span className="pf-mono">
+                                    {formatModelName(t.seats.builderA)}
+                                    {t.winnerSeat === "builderA" ? " · selected" : ""}
                                   </span>
                                 </div>
-                                {sub.diffStat && <pre className="pf-diff-pre">{sub.diffStat}</pre>}
-                                {sub.diffPreview && (
-                                  <details>
-                                    <summary className="pf-muted" style={{ cursor: "pointer", fontSize: 11.5 }}>
-                                      View code diff{sub.diffTruncated ? " (truncated)" : ""}
-                                    </summary>
-                                    <pre className="pf-diff-pre">{sub.diffPreview}</pre>
-                                  </details>
-                                )}
+                                <div
+                                  className="pf-wall-divider"
+                                  title="Builder A and Builder B work in separate isolated clones"
+                                >
+                                  <span className="pf-wall-label">isolated · cannot see each other</span>
+                                </div>
+                                <div className="pf-seat-line">
+                                  <span className="pf-seat-role">Builder B</span>
+                                  <span className="pf-mono">
+                                    {formatModelName(t.seats.builderB)}
+                                    {t.winnerSeat === "builderB" ? " · selected" : ""}
+                                  </span>
+                                </div>
                               </div>
-                            ))}
+
+                              <div className="pf-cross-arrow">
+                                <span className="pf-arrow-h">reviewed by →</span>
+                                <span className="pf-arrow-v">↓ reviewed by</span>
+                              </div>
+
+                              <div className="pf-seat-col" style={{ justifyContent: "space-between" }}>
+                                <div className="pf-seat-line">
+                                  <span className="pf-seat-role">Reviewer 1</span>
+                                  <span className="pf-mono">
+                                    {formatModelName(t.seats.reviewer1)}
+                                    {r1 ? ` · ${formatScore(r1.score, r1.scoreScale)} (${r1.commandsCount} checks)` : ""}
+                                  </span>
+                                </div>
+                                <div className="pf-seat-line">
+                                  <span className="pf-seat-role">Reviewer 2</span>
+                                  <span className="pf-mono">
+                                    {formatModelName(t.seats.reviewer2)}
+                                    {r2 ? ` · ${formatScore(r2.score, r2.scoreScale)} (${r2.commandsCount} checks)` : ""}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
                           </div>
-                        )}
-                      </>
-                    ) : (
-                      <div className="pf-muted">No review details recorded yet.</div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+
+                          {loadingDetail ? (
+                            <div className="pf-muted">Loading task details...</div>
+                          ) : taskDetail ? (
+                            <>
+                              {taskDetail.reconciledNote && (
+                                <div className="pf-verdict-strip">
+                                  <span>{taskDetail.reconciledNote}</span>
+                                </div>
+                              )}
+
+                              {(taskDetail.verdicts.reviewer1 || taskDetail.verdicts.reviewer2) && (
+                                <div>
+                                  <div className="pf-detail-label">Reviewer Reports</div>
+                                  <div className="pf-grid-2">
+                                    {(["reviewer1", "reviewer2"] as const).map((seat) => {
+                                      const rev = taskDetail.verdicts[seat];
+                                      if (!rev) return null;
+                                      return (
+                                        <div key={seat} className="pf-seat-col">
+                                          <div className="pf-row">
+                                            <span style={{ fontWeight: 600 }}>
+                                              {seat === "reviewer1" ? "Reviewer 1" : "Reviewer 2"}
+                                            </span>
+                                            <span className="pf-mono pf-muted">
+                                              {formatModelName(rev.model)}
+                                            </span>
+                                          </div>
+                                          {Object.entries(rev.submissions).map(([label, sub]) => (
+                                            <div key={label} className="pf-verdict-entry">
+                                              <div className="pf-row">
+                                                <span className="pf-mono">{label}</span>
+                                                <span
+                                                  className={`pf-tag ${sub.status === "PASS" ? "ok" : "err"}`}
+                                                >
+                                                  {sub.status === "PASS" ? "Approved" : "Rejected"} ·{" "}
+                                                  {formatScore(sub.score, sub.scoreScale)}
+                                                </span>
+                                              </div>
+                                              {sub.blockingFindings.length > 0 && (
+                                                <ul className="pf-finding-list">
+                                                  {sub.blockingFindings.map((finding, fIdx) => (
+                                                    <li key={fIdx}>
+                                                      <InlineRichText text={finding} />
+                                                    </li>
+                                                  ))}
+                                                </ul>
+                                              )}
+                                              {sub.notes && (
+                                                <div className="pf-muted">
+                                                  <InlineRichText text={sub.notes} />
+                                                </div>
+                                              )}
+                                              {sub.commandsRun.length > 0 && (
+                                                <details className="pf-checks-details">
+                                                  <summary className="pf-mono pf-faint">
+                                                    Checks run ({sub.commandsRun.length}{" "}
+                                                    {sub.commandsRun.length === 1 ? "command" : "commands"})
+                                                  </summary>
+                                                  <ul className="pf-checks-list">
+                                                    {sub.commandsRun.map((cmd, cIdx) => (
+                                                      <li key={cIdx} className="pf-mono">
+                                                        {cmd}
+                                                      </li>
+                                                    ))}
+                                                  </ul>
+                                                </details>
+                                              )}
+                                            </div>
+                                          ))}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
+                              {taskDetail.brief && (
+                                <details className="pf-checks-details">
+                                  <summary className="pf-detail-label" style={{ cursor: "pointer", marginBottom: 0 }}>
+                                    Task Specification
+                                  </summary>
+                                  <pre className="pf-diff-pre">{taskDetail.brief.trim()}</pre>
+                                </details>
+                              )}
+
+                              {taskDetail.submissions.length > 0 && (
+                                <div>
+                                  <div className="pf-detail-label">Code Submissions</div>
+                                  {taskDetail.submissions.map((sub) => (
+                                    <div key={sub.label} className="pf-verdict-entry">
+                                      <div className="pf-row">
+                                        <span className="pf-mono" style={{ fontWeight: 600 }}>
+                                          {sub.label} · {sub.commitSha.slice(0, 10)} ({sub.commitCount}{" "}
+                                          {sub.commitCount === 1 ? "commit" : "commits"})
+                                        </span>
+                                      </div>
+                                      {sub.diffStat && <pre className="pf-diff-pre">{sub.diffStat}</pre>}
+                                      {sub.diffPreview && (
+                                        <details>
+                                          <summary
+                                            className="pf-muted"
+                                            style={{ cursor: "pointer", fontSize: 11.5 }}
+                                          >
+                                            View code diff{sub.diffTruncated ? " (truncated)" : ""}
+                                          </summary>
+                                          <pre className="pf-diff-pre">{sub.diffPreview}</pre>
+                                        </details>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <div className="pf-muted">No review details recorded yet.</div>
+                          )}
+                        </div>
+                      )}
+
+                      {!nested && priorAttempts.length > 0 && chainOpen && (
+                        <div className="pf-chain-list">
+                          <div className="pf-detail-label">Earlier Attempts</div>
+                          <div className="pf-list">
+                            {priorAttempts.map((prev) => renderTaskCard(prev, true))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                };
+
+                return renderTaskCard(task, false);
+              })}
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -673,15 +980,19 @@ export function QueuePanel({
                     </span>
                   </div>
                   <div className="pf-row-left">
-                    {(["linux", "macos", "windows"] as const).map((os) => (
-                      <span
-                        key={os}
-                        className={`pf-tag ${batch.osResults?.[os]?.status === "PASS" ? "ok" : "err"}`}
-                      >
-                        {os === "macos" ? "macOS" : os.charAt(0).toUpperCase() + os.slice(1)}{" "}
-                        {batch.osResults?.[os]?.status === "PASS" ? "passed" : "failed"}
-                      </span>
-                    ))}
+                    {((batch.requiredPlatforms?.length
+                      ? batch.requiredPlatforms
+                      : ["linux", "macos", "windows"]) as Array<"linux" | "macos" | "windows">).map(
+                      (os) => (
+                        <span
+                          key={os}
+                          className={`pf-tag ${batch.osResults?.[os]?.status === "PASS" ? "ok" : "err"}`}
+                        >
+                          {os === "macos" ? "macOS" : os.charAt(0).toUpperCase() + os.slice(1)}{" "}
+                          {batch.osResults?.[os]?.status === "PASS" ? "passed" : "failed"}
+                        </span>
+                      ),
+                    )}
                   </div>
                 </div>
                 <div className="pf-row">
@@ -966,7 +1277,58 @@ export function SkillsPanel({
       </div>
 
       {(repo.principles.length > 0 || repo.goals.length > 0) && (
-        <div className={repo.principles.length > 0 && repo.goals.length > 0 ? "pf-grid-2" : "pf-section"}>
+        <>
+          {repo.goals.length > 0 && (
+            <div className="pf-section">
+              <div className="pf-section-head">
+                <h2 className="pf-section-title">Project Goals ({repo.goals.length})</h2>
+                <span className="pf-mono pf-faint">docs/project-goals.md</span>
+              </div>
+              <div className="pf-table-wrap">
+                <table className="pf-table">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>Goal</th>
+                      <th>Baseline</th>
+                      <th>Target</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {repo.goals.map((g) => (
+                      <tr key={g.id}>
+                        <td className="pf-goal-id">
+                          <div className="pf-mono" style={{ fontWeight: 600 }}>{g.id}</div>
+                          {g.type && <span className="pf-tag">{g.type}</span>}
+                        </td>
+                        <td>
+                          <div>
+                            <InlineRichText text={g.goal || g.metric || "—"} />
+                          </div>
+                          {g.subsystem && g.subsystem !== "Overall" && (
+                            <div className="pf-faint" style={{ fontSize: 11 }}>{g.subsystem}</div>
+                          )}
+                        </td>
+                        <td className="pf-muted">
+                          <InlineRichText text={g.baseline} />
+                        </td>
+                        <td>
+                          <InlineRichText text={g.target} />
+                        </td>
+                        <td>
+                          <span className={`pf-tag ${g.status === "met" ? "ok" : "warn"}`}>
+                            {g.status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {repo.principles.length > 0 && (
             <div className="pf-section">
               <div className="pf-section-head">
@@ -982,46 +1344,17 @@ export function SkillsPanel({
                       </span>
                       <span className={`pf-tag ${dp.status === "confirmed" ? "ok" : "warn"}`}>{dp.status}</span>
                     </div>
-                    {dp.rule && <div className="pf-muted">{dp.rule}</div>}
+                    {dp.rule && (
+                      <div className="pf-muted">
+                        <InlineRichText text={dp.rule} />
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
             </div>
           )}
-
-          {repo.goals.length > 0 && (
-            <div className="pf-section">
-              <div className="pf-section-head">
-                <h2 className="pf-section-title">Project Goals ({repo.goals.length})</h2>
-                <span className="pf-mono pf-faint">docs/project-goals.md</span>
-              </div>
-              <div className="pf-table-wrap">
-                <table className="pf-table">
-                  <thead>
-                    <tr>
-                      <th>ID</th>
-                      <th>Type</th>
-                      <th>Baseline</th>
-                      <th>Target</th>
-                      <th>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {repo.goals.map((g) => (
-                      <tr key={g.id}>
-                        <td className="pf-mono">{g.id}</td>
-                        <td><span className="pf-tag">{g.type}</span></td>
-                        <td className="pf-mono pf-muted">{g.baseline}</td>
-                        <td className="pf-mono">{g.target}</td>
-                        <td><span className={`pf-tag ${g.status === "met" ? "ok" : "warn"}`}>{g.status}</span></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-        </div>
+        </>
       )}
     </>
   );
@@ -1034,9 +1367,16 @@ export function TrailPanel({ repo }: { repo: ActiveRepoSnapshot }) {
   const [query, setQuery] = useState("");
   const [showRaw, setShowRaw] = useState(false);
 
-  const phases = Array.from(new Set(repo.decisions.map((d) => d.phase)));
+  const knownPhases = Array.from(
+    new Set(repo.decisions.map((d) => d.phase).filter((p) => isKnownPhase(p))),
+  );
+  const hasOtherPhases = repo.decisions.some((d) => !isKnownPhase(d.phase));
   const rows = repo.decisions.filter((d) => {
-    if (phaseFilter !== "all" && d.phase !== phaseFilter) return false;
+    if (phaseFilter === "__other__") {
+      if (isKnownPhase(d.phase)) return false;
+    } else if (phaseFilter !== "all" && d.phase !== phaseFilter) {
+      return false;
+    }
     if (!query.trim()) return true;
     const q = query.trim().toLowerCase();
     return `${d.phase} ${formatPhaseLabel(d.phase)} ${d.decision} ${d.why} ${d.evidence} ${d.result}`
@@ -1068,9 +1408,10 @@ export function TrailPanel({ repo }: { repo: ActiveRepoSnapshot }) {
             onChange={(e) => setPhaseFilter(e.target.value)}
           >
             <option value="all">All events ({repo.decisions.length})</option>
-            {phases.map((p) => (
+            {knownPhases.map((p) => (
               <option key={p} value={p}>{formatPhaseLabel(p)}</option>
             ))}
+            {hasOtherPhases && <option value="__other__">Other events</option>}
           </select>
           <button
             className="pf-btn sm ghost"
@@ -1101,6 +1442,7 @@ export function TrailPanel({ repo }: { repo: ActiveRepoSnapshot }) {
             <tbody>
               {rows.map((r, i) => {
                 const badge = formatResultBadge(r.result);
+                const outcomeText = showRaw ? r.result.trim() : badge.label;
                 return (
                   <tr key={`${r.ts}-${i}`}>
                     <td className="pf-mono pf-faint" style={{ whiteSpace: "nowrap" }} title={r.ts}>
@@ -1115,7 +1457,11 @@ export function TrailPanel({ repo }: { repo: ActiveRepoSnapshot }) {
                     </td>
                     {showRaw && <td className="pf-mono pf-muted">{r.evidence}</td>}
                     <td>
-                      <span className={`pf-tag ${badge.cls}`}>{showRaw ? r.result : badge.label}</span>
+                      {outcomeText ? (
+                        <span className={`pf-tag ${badge.cls}`}>{outcomeText}</span>
+                      ) : (
+                        <span className="pf-faint">—</span>
+                      )}
                     </td>
                   </tr>
                 );

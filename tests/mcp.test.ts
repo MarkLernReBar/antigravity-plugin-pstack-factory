@@ -250,3 +250,380 @@ test("MCP App server exposes UI resource, runs live demo sandbox, and enforces s
     rmSync(scratchDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
+
+test("v0.4.0 MCP server handles git worktrees, reconciles wiped tasks + 4-col TSV, and exposes full lifecycle tools", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pstack-factory-mcp-v4-"));
+  const scratchDir = mkdtempSync(join(tmpdir(), "pstack-factory-wt-"));
+  const { server } = await createServer(dataDir);
+  const client = new Client({ name: "mcp-test-v4", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    // 1. Create base repo + git worktree (.git is a FILE, not a directory!)
+    const baseRepo = join(scratchDir, "base-repo");
+    const wtRepo = join(scratchDir, "worktree-branch");
+    mkdirSync(baseRepo, { recursive: true });
+    runGit(baseRepo, ["init", "-b", "main"]);
+    runGit(baseRepo, ["config", "user.email", "t@t"]);
+    runGit(baseRepo, ["config", "user.name", "t"]);
+    writeFileSync(join(baseRepo, "README.md"), "# Base\n", "utf8");
+    runGit(baseRepo, ["add", "."]);
+    runGit(baseRepo, ["commit", "-m", "init"]);
+    runGit(baseRepo, ["worktree", "add", "-b", "feature-recovery", wtRepo, "main"]);
+
+    // Add 1 commit ahead of main on the worktree branch
+    writeFileSync(join(wtRepo, "ahead.txt"), "ahead\n", "utf8");
+    runGit(wtRepo, ["add", "ahead.txt"]);
+    runGit(wtRepo, ["commit", "-m", "ahead commit"]);
+
+    // Install pre-push hook inside git worktree (must NOT throw ENOTDIR!)
+    const hookRes = await client.callTool({
+      name: "app_install_templates",
+      arguments: { repo: wtRepo, prePushHook: true },
+    });
+    assert.notEqual(hookRes.isError, true, JSON.stringify(hookRes.content));
+    const wtSnap = (
+      hookRes.structuredContent as {
+        activeRepo: {
+          hasPrePushHook: boolean;
+          branch: string;
+          headSha: string;
+          mainSha: string;
+          aheadOfMain: number;
+        };
+      }
+    ).activeRepo;
+    assert.equal(wtSnap.hasPrePushHook, true);
+    assert.equal(wtSnap.branch, "feature-recovery");
+    assert.equal(wtSnap.aheadOfMain, 1);
+    assert.notEqual(wtSnap.headSha, wtSnap.mainSha);
+
+    // 2. Model MCP lifecycle: init -> packet -> adjudicate (reject) -> revise -> packet -> adjudicate (admit) -> log -> prune
+    const initRes = await client.callTool({
+      name: "factory_init_task",
+      arguments: {
+        repo: wtRepo,
+        taskId: "ui1-mcp-test",
+        engine: "performance",
+        baseRef: "feature-recovery",
+        builderA: "pro",
+        builderB: "flash_lite",
+        reviewer1: "inherit",
+        reviewer2: "flash",
+        briefText: "Goal (Wave 1): Reduce `app.js` size cleanly.",
+      },
+    });
+    assert.notEqual(initRes.isError, true, JSON.stringify(initRes.content));
+    const m = initRes.structuredContent as {
+      wall: { alphaWorktree: string; betaWorktree: string };
+    };
+    writeFileSync(join(m.wall.alphaWorktree, "opt.txt"), "v1\n", "utf8");
+    runGit(m.wall.alphaWorktree, ["add", "opt.txt"]);
+    runGit(m.wall.alphaWorktree, ["commit", "-m", "a"]);
+    writeFileSync(join(m.wall.betaWorktree, "opt.txt"), "v1b\n", "utf8");
+    runGit(m.wall.betaWorktree, ["add", "opt.txt"]);
+    runGit(m.wall.betaWorktree, ["commit", "-m", "b"]);
+
+    const pktRes = await client.callTool({
+      name: "factory_packet",
+      arguments: { repo: wtRepo, taskId: "ui1-mcp-test" },
+    });
+    assert.notEqual(pktRes.isError, true, JSON.stringify(pktRes.content));
+
+    const taskDir = join(wtRepo, ".pstack-factory", "tasks", "ui1-mcp-test");
+    writeFileSync(
+      join(taskDir, "verdict-reviewer-1.json"),
+      JSON.stringify({
+        reviewerSeat: "reviewer1",
+        model: "inherit",
+        submissions: {
+          "submission-1": {
+            status: "FAIL",
+            score: 7,
+            commandsRun: ["npm test"],
+            blockingFindings: ["Missing edge check"],
+          },
+          "submission-2": {
+            status: "FAIL",
+            score: 5,
+            commandsRun: ["npm test"],
+            blockingFindings: ["Broken build"],
+          },
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(taskDir, "verdict-reviewer-2.json"),
+      JSON.stringify({
+        reviewerSeat: "reviewer2",
+        model: "flash",
+        submissions: {
+          "submission-1": { status: "PASS", score: 8, commandsRun: ["npm test"], blockingFindings: [] },
+          "submission-2": { status: "PASS", score: 7, commandsRun: ["npm test"], blockingFindings: [] },
+        },
+      }),
+      "utf8",
+    );
+
+    const adjRej = await client.callTool({
+      name: "factory_adjudicate",
+      arguments: { repo: wtRepo, taskId: "ui1-mcp-test" },
+    });
+    assert.notEqual(adjRej.isError, true, JSON.stringify(adjRej.content));
+    assert.equal((adjRej.structuredContent as { status: string }).status, "REJECTED");
+
+    const revRes = await client.callTool({
+      name: "factory_revise_task",
+      arguments: {
+        repo: wtRepo,
+        fromTaskId: "ui1-mcp-test",
+        submissionLabel: "submission-1",
+        taskId: "ui1-mcp-test-v2",
+        fixBriefText: "Add missing edge check",
+        mode: "single",
+        builderA: "pro",
+        builderB: "flash_lite",
+        reviewer1: "inherit",
+        reviewer2: "flash",
+      },
+    });
+    assert.notEqual(revRes.isError, true, JSON.stringify(revRes.content));
+    const revWall = (revRes.structuredContent as { wall: { alphaWorktree: string } }).wall;
+    writeFileSync(join(revWall.alphaWorktree, "opt.txt"), "v2-fixed\n", "utf8");
+    runGit(revWall.alphaWorktree, ["add", "opt.txt"]);
+    runGit(revWall.alphaWorktree, ["commit", "-m", "fix edge"]);
+
+    const pkt2 = await client.callTool({
+      name: "factory_packet",
+      arguments: { repo: wtRepo, taskId: "ui1-mcp-test-v2" },
+    });
+    assert.notEqual(pkt2.isError, true, JSON.stringify(pkt2.content));
+
+    const task2Dir = join(wtRepo, ".pstack-factory", "tasks", "ui1-mcp-test-v2");
+    for (const [fn, seat, model] of [
+      ["verdict-reviewer-1.json", "reviewer1", "inherit"],
+      ["verdict-reviewer-2.json", "reviewer2", "flash"],
+    ] as const) {
+      writeFileSync(
+        join(task2Dir, fn),
+        JSON.stringify({
+          reviewerSeat: seat,
+          model,
+          submissions: {
+            "submission-1": { status: "PASS", score: 9, commandsRun: ["npm test"], blockingFindings: [] },
+          },
+        }),
+        "utf8",
+      );
+    }
+    const adjOk = await client.callTool({
+      name: "factory_adjudicate",
+      arguments: { repo: wtRepo, taskId: "ui1-mcp-test-v2" },
+    });
+    assert.notEqual(adjOk.isError, true, JSON.stringify(adjOk.content));
+    assert.equal((adjOk.structuredContent as { status: string }).status, "ADMITTED");
+
+    const logRes = await client.callTool({
+      name: "factory_log_decision",
+      arguments: {
+        repo: wtRepo,
+        phase: "coordinator-audit",
+        decision: "Verified UI-1 fix",
+        why: "All checks green",
+        evidence: "task=ui1-mcp-test-v2",
+        result: "PASS",
+      },
+    });
+    assert.notEqual(logRes.isError, true);
+
+    const pruneRes = await client.callTool({
+      name: "factory_prune_task",
+      arguments: { repo: wtRepo },
+    });
+    assert.notEqual(pruneRes.isError, true);
+
+    // 3. Simulate legacy wiped repo + malformed 4-column TSV row -> zero zombie "building" tasks!
+    const wipedPriv = join(wtRepo, ".pstack-factory", "private", "tasks", "legacy-wiped-task");
+    mkdirSync(wipedPriv, { recursive: true });
+    writeFileSync(
+      join(wipedPriv, "manifest.json"),
+      JSON.stringify({
+        version: 2,
+        taskId: "legacy-wiped-task",
+        engine: "feature",
+        baseSha: "1234567890",
+        seats: { builderA: "pro", builderB: "flash", reviewer1: "inherit", reviewer2: "flash_lite" },
+        createdAt: "2026-12-30T10:00:00.000Z",
+      }),
+      "utf8",
+    );
+    const tsvPath = join(wtRepo, ".pstack-factory", "decisions.tsv");
+    writeFileSync(
+      tsvPath,
+      `${readFileSync(tsvPath, "utf8")}2026-12-30T11:00:00Z\tlegacy-wiped-task\tREJECTED\tFound 1 real regression in parser\n`,
+      "utf8",
+    );
+
+    const stRes = await client.callTool({ name: "factory_status", arguments: { repo: wtRepo } });
+    const snap = (
+      stRes.structuredContent as {
+        activeRepo: {
+          tasks: Array<{
+            taskId: string;
+            stage: string;
+            chainSize: number;
+            blockingSummary: string[];
+          }>;
+          decisions: Array<{ phase: string; result: string; decision: string }>;
+          counts: { activeTasks: number };
+        };
+      }
+    ).activeRepo;
+    assert.equal(snap.counts.activeTasks, 0);
+    const legacy = snap.tasks.find((t) => t.taskId === "legacy-wiped-task");
+    assert.equal(legacy?.stage, "rejected");
+    assert.ok(legacy?.blockingSummary[0]?.includes("regression in parser"));
+    const chainTop = snap.tasks.find((t) => t.taskId === "ui1-mcp-test-v2");
+    assert.equal(chainTop?.chainSize, 2);
+    assert.ok(
+      snap.decisions.some(
+        (d) => d.phase === "task-adjudicate" && d.result === "REJECTED" && d.decision.includes("legacy-wiped-task"),
+      ),
+    );
+  } finally {
+    await client.close();
+    await server.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(scratchDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("v0.5.0 real-time thread streamer matches Coordinator, Builder, and Reviewer Antigravity transcripts cleanly", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pstack-factory-mcp-v5-"));
+  const brainDir = mkdtempSync(join(tmpdir(), "pstack-factory-brain-v5-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "pstack-factory-repo-v5-"));
+  const { server } = await createServer(dataDir, { brainDir });
+  const client = new Client({ name: "mcp-test-v5", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    runGit(repoDir, ["init", "-b", "main"]);
+    runGit(repoDir, ["config", "user.email", "t@t"]);
+    runGit(repoDir, ["config", "user.name", "t"]);
+    writeFileSync(join(repoDir, "README.md"), "# Stream Test\n", "utf8");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "init"]);
+
+    const initRes = await client.callTool({
+      name: "factory_init_task",
+      arguments: {
+        repo: repoDir,
+        taskId: "live-stream-task",
+        engine: "performance",
+        builderA: "pro",
+        builderB: "flash_lite",
+        reviewer1: "inherit",
+        reviewer2: "flash",
+        briefText: "CRITICAL ISOLATION WARNING:\nUse PY=/tmp/venv/bin/python\nGoal: Cut cold-start latency under 200ms cleanly.",
+      },
+    });
+    assert.notEqual(initRes.isError, true, JSON.stringify(initRes.content));
+    const m = initRes.structuredContent as { wall: { alphaWorktree: string; betaWorktree: string } };
+    const wsA = m.wall.alphaWorktree.split(/[/\\]/).pop()!;
+
+    // Write simulated live Builder A transcript + running Coordinator transcript into isolated brainDir
+    const nowIso = new Date().toISOString();
+    const baLogDir = join(brainDir, "aaaaaaaa-1111-2222-3333-444444444444", ".system_generated", "logs");
+    mkdirSync(baLogDir, { recursive: true });
+    writeFileSync(
+      join(baLogDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: nowIso,
+          content: `Work inside ${repoDir}/.pstack-factory/tasks/live-stream-task/builders/${wsA}`,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: nowIso,
+          model: "gemini-4-hydrogen-tiered-high",
+          tool_calls: [
+            { name: "update_focus", args: { focus: '"Profiling startup latency"' } },
+            { name: "edit_file", args: { Path: `"${repoDir}/src/boot.ts"` } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: nowIso,
+          content: "Task Description: Run cold-start benchmark suite",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const coordLogDir = join(brainDir, "cccccccc-1111-2222-3333-444444444444", ".system_generated", "logs");
+    mkdirSync(coordLogDir, { recursive: true });
+    writeFileSync(
+      join(coordLogDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 10,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: nowIso,
+          model: "gemini-4-neon-xhigh",
+          content: `Coordinating tasks in ${repoDir}/.pstack-factory`,
+          tool_calls: [{ name: "update_focus", args: { focus: '"Monitoring parallel builders"' } }],
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const liveRes = await client.callTool({
+      name: "app_get_live_threads",
+      arguments: { repo: repoDir },
+    });
+    assert.notEqual(liveRes.isError, true);
+    const livePayload = (
+      liveRes.structuredContent as {
+        liveThreads: {
+          activeCount: number;
+          coordinator: { status: string; currentAction: string } | null;
+          byTask: Record<string, { builderA?: { status: string; filesTouched: string[]; events: unknown[] } }>;
+        };
+      }
+    ).liveThreads;
+    assert.equal(livePayload.activeCount, 2);
+    assert.equal(livePayload.coordinator?.status, "running");
+    assert.equal(livePayload.byTask["live-stream-task"]?.builderA?.status, "running");
+    assert.ok(livePayload.byTask["live-stream-task"]?.builderA?.filesTouched.includes("src/boot.ts"));
+    assert.ok((livePayload.byTask["live-stream-task"]?.builderA?.events.length ?? 0) >= 2);
+
+    const detailRes = await client.callTool({
+      name: "app_get_task_detail",
+      arguments: { repo: repoDir, taskId: "live-stream-task" },
+    });
+    const detail = detailRes.structuredContent as {
+      plainGoal: string;
+      threads: { builderA: { shortId: string; status: string } | null };
+    };
+    assert.equal(detail.plainGoal, "Cut cold-start latency under 200ms cleanly.");
+    assert.equal(detail.threads.builderA?.shortId, "aaaaaaaa");
+    assert.equal(detail.threads.builderA?.status, "running");
+  } finally {
+    await client.close();
+    await server.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(brainDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});

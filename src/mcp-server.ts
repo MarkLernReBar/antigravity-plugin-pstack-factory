@@ -11,10 +11,24 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
-import { assertWithinDir, expandTilde, validateSlug } from "../scripts/common.mjs";
+import {
+  appendDecisionRow,
+  assertWithinDir,
+  ensureFactoryDir,
+  expandTilde,
+  validateSlug,
+} from "../scripts/common.mjs";
 import { enqueueCommit, initQueue } from "../scripts/merge-queue.mjs";
 import { lintSkillEdit, scanForBlindingLeaks } from "../scripts/skill-ab.mjs";
-import { initTask, validateSeatAssignment } from "../scripts/task-pipeline.mjs";
+import {
+  adjudicateTask,
+  buildReviewPacket,
+  initTask,
+  pruneAllSettledWorkspaces,
+  pruneTaskWorkspaces,
+  reviseTask,
+  validateSeatAssignment,
+} from "../scripts/task-pipeline.mjs";
 import { FactoryStore } from "./core/factory-store.js";
 import type { FactoryOpenPayload, FactoryTab } from "./core/types.js";
 
@@ -98,21 +112,24 @@ function summarizePayload(payload: FactoryOpenPayload): string {
   }
   const r = payload.activeRepo;
   return [
-    `Opened pstack Factory for ${r.name} (${r.branch}@${r.mainSha}).`,
-    `Tasks: ${r.tasks.length} (Coordinator ${r.counts.coordinatorTasks}, Feature ${r.counts.featureTasks}, Performance ${r.counts.performanceTasks}).`,
+    `Opened pstack Factory for ${r.name} (${r.branch}@${r.headSha || r.mainSha}).`,
+    `Tasks: ${r.tasks.length} (${r.counts.activeTasks} active, ${r.counts.approvedTasks} approved, ${r.counts.rejectedTasks} needs revision; Coordinator ${r.counts.coordinatorTasks}, Feature ${r.counts.featureTasks}, Performance ${r.counts.performanceTasks}).`,
     `Merge queue: ${r.counts.pendingQueue} pending, ${r.counts.landedCommits} landed, ${r.counts.evictedCommits} evicted.`,
     `Judgment docs: ${r.principles.length} DP cards, ${r.goals.length} goals. Skill A/B runs: ${r.counts.shippedSkills} shipped, ${r.counts.droppedSkills} dropped.`,
   ].join(" ");
 }
 
-export async function createServer(dataDir: string): Promise<{
+export async function createServer(
+  dataDir: string,
+  opts?: { brainDir?: string },
+): Promise<{
   server: McpServer;
   store: FactoryStore;
 }> {
-  const store = new FactoryStore({ dataDir });
+  const store = new FactoryStore({ dataDir, brainDir: opts?.brainDir });
   const server = new McpServer({
     name: "pstack-factory",
-    version: "0.3.0",
+    version: "0.5.0",
   });
 
   registerAppResource(
@@ -210,6 +227,8 @@ export async function createServer(dataDir: string): Promise<{
         reviewer1: z.string().describe("Model ID for Reviewer 1"),
         reviewer2: z.string().describe("Model ID for Reviewer 2"),
         briefText: z.string().describe("Task specification given identically to both blind builders"),
+        allowWeakReviewer: z.boolean().optional().describe("Allow fast-tier reviewer override"),
+        envLinks: z.array(z.string()).optional().describe("Relative repo paths to symlink into clones (e.g. .venv)"),
       },
       annotations: WRITE_LOCAL,
     },
@@ -221,6 +240,8 @@ export async function createServer(dataDir: string): Promise<{
         engine: args.engine,
         baseRef: args.baseRef ?? null,
         briefText: args.briefText,
+        allowWeakReviewer: args.allowWeakReviewer ?? null,
+        envLinks: args.envLinks ?? [],
         seats: {
           builderA: args.builderA,
           builderB: args.builderB,
@@ -237,6 +258,191 @@ export async function createServer(dataDir: string): Promise<{
           },
         ],
         structuredContent: manifest as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 3b. Model tool: surgical revision on a rejected candidate
+  server.registerTool(
+    "factory_revise_task",
+    {
+      title: "Revise Rejected Task Candidate",
+      description:
+        "Create a sanctioned surgical revision anchored on a prior task's rejected candidate commit, preserving full cumulative diff verification and non-self-review across both independent reviewers.",
+      inputSchema: {
+        repo: z.string().describe("Path to git repository"),
+        fromTaskId: z.string().describe("Prior rejected task slug"),
+        submissionLabel: z.string().describe("Candidate label from prior review packet (e.g. submission-1)"),
+        taskId: z.string().describe("New revision task slug (e.g. my-task-r2)"),
+        fixBriefText: z.string().describe("Targeted specification of defects to repair"),
+        builderA: z.string().describe("Model ID for Revision Builder A"),
+        builderB: z.string().describe("Model ID for Revision Builder B"),
+        reviewer1: z.string().describe("Model ID for Reviewer 1 (must differ from builders and original author)"),
+        reviewer2: z.string().describe("Model ID for Reviewer 2 (must differ from builders and original author)"),
+        mode: z.enum(["dual", "single"]).optional().describe("dual (2 blind fix builders, default) or single (1 surgical fixer)"),
+        allowWeakReviewer: z.boolean().optional(),
+        envLinks: z.array(z.string()).optional(),
+      },
+      annotations: WRITE_LOCAL,
+    },
+    async (args) => {
+      const absRepo = resolve(expandTilde(args.repo));
+      const manifest = reviseTask({
+        repoDir: absRepo,
+        fromTaskId: args.fromTaskId,
+        submissionLabel: args.submissionLabel,
+        taskId: args.taskId,
+        fixBriefText: args.fixBriefText,
+        mode: args.mode ?? "dual",
+        allowWeakReviewer: args.allowWeakReviewer ?? null,
+        envLinks: args.envLinks ?? [],
+        seats: {
+          builderA: args.builderA,
+          builderB: args.builderB,
+          reviewer1: args.reviewer1,
+          reviewer2: args.reviewer2,
+        },
+      });
+      store.addRepo(absRepo);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Initialized revision "${manifest.taskId}" from "${args.fromTaskId}" (${args.submissionLabel}). Workspaces: ${manifest.wall.alphaWorktree}${manifest.wall.betaWorktree ? ` and ${manifest.wall.betaWorktree}` : " (single mode)"}.`,
+          },
+        ],
+        structuredContent: manifest as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 3c. Model tool: build blinded review packet
+  server.registerTool(
+    "factory_packet",
+    {
+      title: "Build Blinded Review Packet",
+      description:
+        "Fetch builder commits, strip identities, randomize submission order, generate streaming diff patches, and create detached review checkouts.",
+      inputSchema: {
+        repo: z.string().describe("Path to git repository"),
+        taskId: z.string().describe("Task slug"),
+        allowSingleBuilder: z.boolean().optional().describe("Waive single-builder dropout explicitly"),
+      },
+      annotations: WRITE_LOCAL,
+    },
+    async (args) => {
+      const absRepo = resolve(expandTilde(args.repo));
+      const { reviewPacket } = buildReviewPacket({
+        repoDir: absRepo,
+        taskId: args.taskId,
+        allowSingleBuilder: Boolean(args.allowSingleBuilder),
+      });
+      store.addRepo(absRepo);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Built blinded review packet for "${args.taskId}" with ${reviewPacket.submissions.length} submission(s).${reviewPacket.warnings?.length ? ` Warnings: ${reviewPacket.warnings.join(" ")}` : ""}`,
+          },
+        ],
+        structuredContent: reviewPacket as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 3d. Model tool: adjudicate dual reviewer verdicts
+  server.registerTool(
+    "factory_adjudicate",
+    {
+      title: "Adjudicate Blind Task Reviews",
+      description:
+        "Strictly validate both reviewer verdicts (0-10 score scale, required schema), persist durable records, mint an HMAC admission ticket on dual PASS, and prune disposable workspaces.",
+      inputSchema: {
+        repo: z.string().describe("Path to git repository"),
+        taskId: z.string().describe("Task slug"),
+        verdict1Path: z.string().optional(),
+        verdict2Path: z.string().optional(),
+        keepWorkspaces: z.boolean().optional().describe("Keep disposable builder/review clones after adjudication"),
+      },
+      annotations: WRITE_LOCAL,
+    },
+    async (args) => {
+      const absRepo = resolve(expandTilde(args.repo));
+      const outcome = adjudicateTask({
+        repoDir: absRepo,
+        taskId: args.taskId,
+        verdict1Path: args.verdict1Path ?? null,
+        verdict2Path: args.verdict2Path ?? null,
+        keepWorkspaces: Boolean(args.keepWorkspaces),
+      });
+      store.addRepo(absRepo);
+      const summary =
+        outcome.status === "ADMITTED"
+          ? `ADMITTED "${args.taskId}". Ticket: ${outcome.admissionPath}.`
+          : `REJECTED "${args.taskId}": ${(outcome.blockingFindings ?? []).slice(0, 3).join(" | ") || outcome.reason}`;
+      return {
+        content: [{ type: "text" as const, text: summary }],
+        structuredContent: outcome as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 3e. Model tool: prune settled workspaces
+  server.registerTool(
+    "factory_prune_task",
+    {
+      title: "Prune Task Workspaces",
+      description:
+        "Delete disposable builder clones and detached review checkouts while keeping durable manifests, verdicts, briefs, and admission tickets intact.",
+      inputSchema: {
+        repo: z.string().describe("Path to git repository"),
+        taskId: z.string().optional().describe("Specific task slug (omit to prune all settled tasks)"),
+      },
+      annotations: WRITE_LOCAL,
+    },
+    async (args) => {
+      const absRepo = resolve(expandTilde(args.repo));
+      const result = args.taskId
+        ? pruneTaskWorkspaces({ repoDir: absRepo, taskId: args.taskId })
+        : pruneAllSettledWorkspaces({ repoDir: absRepo });
+      return {
+        content: [{ type: "text" as const, text: `Pruned workspaces in ${absRepo}.` }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 3f. Model tool: schema-safe decision log append
+  server.registerTool(
+    "factory_log_decision",
+    {
+      title: "Log Factory Decision",
+      description:
+        "Append one schema-valid 6-column row to .pstack-factory/decisions.tsv with atomic file locking and formula-injection escaping.",
+      inputSchema: {
+        repo: z.string().describe("Path to git repository"),
+        phase: z.string().min(1).describe("Event phase (e.g. coordinator-research, release-ci, task-note)"),
+        decision: z.string().min(1).describe("Concise summary of the decision"),
+        why: z.string().describe("Rationale or defect summary"),
+        evidence: z.string().describe("SHA, command, run ID, or artifact reference"),
+        result: z.string().min(1).describe("Short outcome token (e.g. OK, PASS, ADMITTED, REJECTED, READY)"),
+      },
+      annotations: WRITE_LOCAL,
+    },
+    async (args) => {
+      const absRepo = resolve(expandTilde(args.repo));
+      ensureFactoryDir(absRepo);
+      const logPath = join(absRepo, ".pstack-factory", "decisions.tsv");
+      appendDecisionRow(logPath, {
+        phase: args.phase,
+        decision: args.decision,
+        why: args.why,
+        evidence: args.evidence,
+        result: args.result,
+      });
+      return {
+        content: [{ type: "text" as const, text: `Logged ${args.phase} (${args.result}) to decisions.tsv.` }],
+        structuredContent: { ok: true, logPath },
       };
     },
   );
@@ -418,7 +624,7 @@ export async function createServer(dataDir: string): Promise<{
     "app_get_task_detail",
     {
       title: "App: Inspect Task Details",
-      description: "Read task specification, diff preview, and reviewer verdicts/findings for the UI.",
+      description: "Read task specification, plain goal, live matched AI threads, diff preview, and reviewer verdicts/findings for the UI.",
       inputSchema: { repo: z.string(), taskId: z.string() },
       annotations: READ_ONLY,
       _meta: APP_ONLY_META,
@@ -428,6 +634,25 @@ export async function createServer(dataDir: string): Promise<{
       return {
         content: [{ type: "text" as const, text: `Loaded detail for ${detail.taskId}` }],
         structuredContent: detail as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "app_get_live_threads",
+    {
+      title: "App: Stream Live Threads",
+      description: "Fast lightweight read of real-time Antigravity coordinator and task subagent threads.",
+      inputSchema: { repo: z.string() },
+      annotations: READ_ONLY,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const liveThreads = store.getLiveThreads(args.repo);
+      return {
+        content: [{ type: "text" as const, text: `Active threads: ${liveThreads.activeCount}` }],
+        structuredContent: { liveThreads } as Record<string, unknown>,
       };
     },
   );
@@ -525,12 +750,19 @@ export async function createServer(dataDir: string): Promise<{
     async (args) => {
       const absRepo = resolve(expandTilde(args.repo));
       const safeTaskId = validateSlug(args.taskId, "task-id");
+      const privRoot = join(absRepo, ".pstack-factory", "private", "tasks");
       const tasksRoot = join(absRepo, ".pstack-factory", "tasks");
-      const admissionPath = assertWithinDir(
+      const privAdmission = assertWithinDir(
+        privRoot,
+        join(privRoot, safeTaskId, "admission.json"),
+        "admissionPath",
+      );
+      const pubAdmission = assertWithinDir(
         tasksRoot,
         join(tasksRoot, safeTaskId, "admission.json"),
         "admissionPath",
       );
+      const admissionPath = existsSync(privAdmission) ? privAdmission : pubAdmission;
       enqueueCommit({ repoDir: absRepo, admissionPath });
       const payload = buildPayload(store, { repo: absRepo, tab: "queue" });
       return {

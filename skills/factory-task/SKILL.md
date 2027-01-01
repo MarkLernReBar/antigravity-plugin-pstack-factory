@@ -33,7 +33,8 @@ Rules enforced in code by `scripts/task-pipeline.mjs`:
 
 - All four model identifiers must be distinct (`new Set(models).size === 4`).
 - No reviewer may share a model or agent ID with either builder.
-- On Antigravity, when the user opts into OpenRouter, pair two distinct native models with two distinct OpenRouter models (or four distinct OpenRouter models across families) for full cross-family diversity. When using native Antigravity only, assign four distinct `Model` slugs from `invoke_subagent` (for example `pro`, `flash`, `flash_lite`, and a fourth distinct model slug from the available catalog) and report any shared family in the synthesis note.
+- Weak fast-tier models (`flash_lite`, `flash-lite`, `nano`) are blocked from `reviewer1` and `reviewer2` by default (pass `--allow-weak-reviewer` only when explicitly waived). On native Antigravity without OpenRouter, place `flash_lite` on `builderB` (fast challenger) and keep stronger models (`inherit`, `flash`, `pro`) on `builderA`, `reviewer1`, and `reviewer2`.
+- When the user opts into OpenRouter, pair two distinct native models with two distinct OpenRouter models (or four distinct OpenRouter models across families) for full cross-family diversity.
 
 ## Step 2: Frame and erect the wall
 
@@ -126,11 +127,13 @@ node ~/.gemini/config/plugins/pstack-factory/scripts/task-pipeline.mjs adjudicat
   --task-id "<task-slug>"
 ```
 
-Outcomes enforced by the script:
-- **Unanimous winner:** Both independent reviewers mark the winning submission `PASS` with zero blocking findings and ran at least one verification command -> mints `.pstack-factory/tasks/<task-slug>/admission.json` bound to that exact commit SHA and `git patch-id`.
-- **Both PASS (tie or graft opportunity):** Picks the higher combined score (or lets the coordinator graft a clean piece from the runner-up per `arena` Phase E). **Any grafted commit changes the SHA and MUST pass a fresh verdict pass from both `Reviewer 1` and `Reviewer 2` before minting `admission.json`.**
-- **Neither passes both reviewers:** Returns `REJECTED` (exit non-zero). No queue ticket is minted. Fix and re-run with fresh builders or narrow the task.
+Outcomes enforced by the script (or via MCP tools `factory_packet`, `factory_adjudicate`, `factory_revise_task`, `factory_prune_task`, `factory_log_decision`):
+- **Strict verdict schema (`0-10` score scale):** `adjudicate` throws `SCHEMA_ERROR` (exit code `2`, zero rows logged) if a verdict omits required keys (`status`, `score`, `commandsRun`, `blockingFindings`), uses a score outside `0-10`, or returns `FAIL` with empty `blockingFindings`. Ask the reviewer to rewrite its verdict JSON cleanly before re-adjudicating.
+- **Unanimous winner:** Both independent reviewers mark the winning submission `PASS` with zero blocking findings and ran at least one verification command -> persists durable records under `.pstack-factory/private/tasks/<task-slug>/`, mints `admission.json` bound to that exact commit SHA and `git patch-id`, and automatically prunes disposable `builders/` and `review/submission-*` checkouts (pass `--keep-workspaces` to keep them).
+- **Both PASS (tie or graft opportunity):** Picks the higher combined score (out of 20). Any grafted commit changes the SHA and MUST pass a fresh verdict pass from both `Reviewer 1` and `Reviewer 2` before minting `admission.json`.
+- **Localized 1-defect rejection (sanctioned surgical revision):** Do not throw away a 60-minute build on a 2-line bug. Use `task-pipeline.mjs revise --repo . --from <rejected-task-id> --submission <label> --task-id <new-id> --mode dual|single ...` (or MCP `factory_revise_task`) to seed isolated builder clone(s) from the prior candidate commit. Both independent reviewers (neither matching the original author nor the revision builder) must then re-verify the full cumulative diff (`originBaseSha..revisedSha`) before minting `admission.json`.
+- **Neither passes with major flaws:** Returns `REJECTED` (exit `1`), logs top blocking findings directly into `decisions.tsv`, and prunes disposable workspaces. Narrow the task before retrying.
 
 ## Step 7: Hand off to merge queue
 
-Pass `.pstack-factory/tasks/<task-slug>/admission.json` directly into [`factory-merge-queue`](../factory-merge-queue/SKILL.md). Never merge the builder branch directly into `main`.
+Pass `.pstack-factory/tasks/<task-slug>/admission.json` (or durable `.pstack-factory/private/tasks/<task-slug>/admission.json`) directly into [`factory-merge-queue`](../factory-merge-queue/SKILL.md). Never merge the builder branch directly into `main`.

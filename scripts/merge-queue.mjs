@@ -11,6 +11,7 @@ import {
   expandTilde,
   hmacSha256Hex,
   isCliEntry,
+  loadFactoryConfig,
   parseCliArgs,
   readJson,
   requireFlag,
@@ -55,6 +56,17 @@ function ensureQueueStateUnlocked(absRepo, mainBranch = null) {
     if (!Array.isArray(existing.pending)) existing.pending = [];
     if (!Array.isArray(existing.landed)) existing.landed = [];
     if (!Array.isArray(existing.rejected)) existing.rejected = [];
+    if (
+      mainBranch &&
+      mainBranch.trim() &&
+      existing.mainBranch !== mainBranch.trim() &&
+      existing.pending.length === 0 &&
+      existing.inFlight.length === 0 &&
+      existing.landed.length === 0
+    ) {
+      existing.mainBranch = mainBranch.trim();
+      writeJsonAtomic(statePath, existing);
+    }
     return existing;
   }
   const resolvedBranch = mainBranch || detectDefaultBranch(absRepo);
@@ -72,9 +84,12 @@ function ensureQueueStateUnlocked(absRepo, mainBranch = null) {
   return state;
 }
 
-export function initQueue({ repoDir, mainBranch = null }) {
+export function initQueue({ repoDir, mainBranch = null, targetBranch = null }) {
   const absRepo = path.resolve(expandTilde(repoDir));
-  return withFileLockSync(stateLockFor(absRepo), () => ensureQueueStateUnlocked(absRepo, mainBranch));
+  const resolvedTarget = targetBranch || mainBranch || null;
+  return withFileLockSync(stateLockFor(absRepo), () =>
+    ensureQueueStateUnlocked(absRepo, resolvedTarget)
+  );
 }
 
 export function enqueueCommit({ repoDir, admissionPath }) {
@@ -154,9 +169,13 @@ export function enqueueCommit({ repoDir, admissionPath }) {
   return item.queued;
 }
 
-export function validateOsVerdicts(osResults, expectedSha) {
+export function validateOsVerdicts(osResults, expectedSha, requiredPlatforms = REQUIRED_PLATFORMS) {
+  const platforms =
+    Array.isArray(requiredPlatforms) && requiredPlatforms.length > 0
+      ? requiredPlatforms
+      : REQUIRED_PLATFORMS;
   const failedPlatforms = [];
-  for (const platform of REQUIRED_PLATFORMS) {
+  for (const platform of platforms) {
     const entry = osResults?.[platform];
     if (!entry) {
       throw new Error(`Missing OS verdict for required platform "${platform}".`);
@@ -189,7 +208,7 @@ export function validateOsVerdicts(osResults, expectedSha) {
   };
 }
 
-function buildIntegrationBatch(repoDir, mainBranch, items, batchId) {
+function buildIntegrationBatch(repoDir, mainBranch, items, batchId, postCherryPickCmd = null) {
   const absRepo = path.resolve(repoDir);
   const baseMainSha = runGit(absRepo, ['rev-parse', mainBranch]);
   const worktreeDir = path.join(
@@ -224,6 +243,36 @@ function buildIntegrationBatch(repoDir, mainBranch, items, batchId) {
           baseMainSha,
           worktreeDir,
           error: err.stderr ? String(err.stderr) : err.message,
+        };
+      }
+    }
+    if (Array.isArray(postCherryPickCmd) && postCherryPickCmd.length > 0) {
+      try {
+        execFileSync(postCherryPickCmd[0], postCherryPickCmd.slice(1), {
+          cwd: worktreeDir,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            MQ_BATCH_ID: batchId,
+            MQ_BASE_SHA: baseMainSha,
+            MQ_WORKTREE: worktreeDir,
+            MQ_TASK_IDS: applied.map((i) => i.taskId).join(','),
+          },
+          maxBuffer: 16 * 1024 * 1024,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        const dirtyAfterHook = runGit(worktreeDir, ['status', '--porcelain']);
+        if (dirtyAfterHook) {
+          runGit(worktreeDir, ['add', '-A']);
+          runGit(worktreeDir, ['commit', '-m', `chore(mq): post-cherry-pick hook for ${batchId}`]);
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          conflictItem: applied[applied.length - 1] || items[0],
+          baseMainSha,
+          worktreeDir,
+          error: `postCherryPickCmd failed: ${err.stderr ? String(err.stderr) : err.message}`,
         };
       }
     }
@@ -339,6 +388,9 @@ export async function processNextBatch({
   }
 
   const absRepo = path.resolve(expandTilde(repoDir));
+  const repoConfig = loadFactoryConfig(absRepo);
+  const requiredPlatforms = repoConfig.requiredPlatforms || REQUIRED_PLATFORMS;
+  const postCherryPickCmd = repoConfig.postCherryPickCmd || null;
   const mutateState = (fn) =>
     withFileLockSync(stateLockFor(absRepo), () => {
       const state = ensureQueueStateUnlocked(absRepo);
@@ -390,7 +442,7 @@ export async function processNextBatch({
           return state.batchesRun;
         });
         const batchId = `${labelPrefix}-b${batchSeq}`;
-        const built = buildIntegrationBatch(absRepo, mainBranch, segment, batchId);
+        const built = buildIntegrationBatch(absRepo, mainBranch, segment, batchId, postCherryPickCmd);
 
         try {
           if (!built.ok) {
@@ -451,7 +503,7 @@ export async function processNextBatch({
             items: segment,
           });
 
-          const verdict = validateOsVerdicts(osResults, built.integrationSha);
+          const verdict = validateOsVerdicts(osResults, built.integrationSha, requiredPlatforms);
 
           if (verdict.passed) {
             const landedSha = fastForwardMain(
@@ -461,7 +513,7 @@ export async function processNextBatch({
               built.integrationSha
             );
             const normalizedOsResults = {};
-            for (const platform of REQUIRED_PLATFORMS) {
+            for (const platform of requiredPlatforms) {
               normalizedOsResults[platform] = {
                 ...osResults[platform],
                 status: 'PASS',
@@ -474,6 +526,7 @@ export async function processNextBatch({
               repoId: computeRepoId(absRepo),
               batchId,
               mainBranch,
+              requiredPlatforms,
               status: 'LANDED',
               baseMainSha: built.baseMainSha,
               landingSha: landedSha,
@@ -508,7 +561,7 @@ export async function processNextBatch({
             appendDecisionRow(path.join(absRepo, '.pstack-factory', 'decisions.tsv'), {
               phase: 'mq-land',
               decision: `Landed batch ${batchId} (${segment.map((i) => i.taskId).join(', ')})`,
-              why: 'Passed Linux, macOS, and Windows on identical commit SHA',
+              why: `Passed ${requiredPlatforms.join(', ')} on identical commit SHA`,
               evidence: `${mainBranch}=${landedSha.slice(0, 10)} receipt=${path.basename(receiptPath)}`,
               result: 'LANDED',
             });
@@ -615,8 +668,12 @@ async function main() {
   const repoDir = requireFlag(flags, 'repo');
 
   if (command === 'init') {
-    const mainBranch = flags['main-branch'] ? String(flags['main-branch']) : null;
-    const state = initQueue({ repoDir, mainBranch });
+    const targetBranch = flags['target-branch']
+      ? String(flags['target-branch'])
+      : flags['main-branch']
+        ? String(flags['main-branch'])
+        : null;
+    const state = initQueue({ repoDir, targetBranch });
     console.log(JSON.stringify(state, null, 2));
     return;
   }

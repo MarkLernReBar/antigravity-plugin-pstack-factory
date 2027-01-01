@@ -211,6 +211,17 @@ textarea {
   background: var(--sig-warn);
 }
 
+.pf-live-dot.active {
+  background: var(--sig-warn);
+  box-shadow: 0 0 0 3px var(--sig-warn-bg);
+}
+
+.pf-btn.pf-refresh-compact {
+  display: none;
+  margin-left: auto;
+  padding: 2px 6px;
+}
+
 .pf-controls {
   display: flex;
   align-items: center;
@@ -228,12 +239,22 @@ textarea {
 @media (max-width: 440px) {
   .pf-header {
     padding: 8px 10px;
+    gap: 6px;
+  }
+  .pf-brand {
+    width: 100%;
+  }
+  .pf-btn.pf-refresh-compact {
+    display: inline-flex;
+  }
+  .pf-btn.pf-refresh-wide {
+    display: none;
   }
   .pf-header .pf-select.pf-repo-select {
-    max-width: 128px;
+    max-width: 122px;
   }
   .pf-branch-badge {
-    max-width: 115px;
+    max-width: 118px;
   }
 }
 
@@ -1223,4 +1244,421 @@ textarea {
   border-radius: 3px;
   background: var(--bg-surface);
   color: var(--fg-muted);
+}
+
+/* ---------- v0.4.0 Scale, Filters, Live Seats, Findings, Rich Inline Code ---------- */
+
+.pf-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.pf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 99px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
+}
+
+.pf-chip:hover {
+  background: var(--bg-subtle);
+  color: var(--fg);
+}
+
+.pf-chip.active {
+  background: var(--ink-inv-bg);
+  border-color: var(--ink-inv-bg);
+  color: var(--ink-inv-fg);
+}
+
+.pf-chain-btn {
+  cursor: pointer;
+}
+
+.pf-chain-btn:hover {
+  border-color: var(--fg-faint);
+  color: var(--fg);
+}
+
+.pf-chain-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.pf-chain-nested {
+  background: var(--bg);
+}
+
+.pf-live-seats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pf-seat-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  border: 1px solid var(--line);
+  background: var(--bg-subtle);
+  color: var(--fg-muted);
+}
+
+.pf-seat-pill.ok {
+  color: var(--sig-ok);
+  background: var(--sig-ok-bg);
+  border-color: var(--sig-ok-line);
+}
+
+.pf-seat-pill.warn {
+  color: var(--sig-warn);
+  background: var(--sig-warn-bg);
+  border-color: var(--sig-warn-line);
+}
+
+.pf-finding-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pf-finding-list {
+  margin: 4px 0;
+  padding: 6px 10px 6px 22px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--sig-err-line);
+  background: var(--sig-err-bg);
+  color: var(--fg-body);
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pf-checks-details {
+  margin-top: 2px;
+}
+
+.pf-checks-details > summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+}
+
+.pf-checks-list {
+  margin: 5px 0 0;
+  padding: 6px 10px 6px 20px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg-surface);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.pf-code-inline {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bg-subtle);
+  color: var(--fg);
+  border: 1px solid var(--line);
+}
+
+.pf-goal-id {
+  white-space: nowrap;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+/* ---------- v0.5.0 Live Mission Control, Thread Streams & Task Story ---------- */
+
+.pf-stage-task-select {
+  max-width: 240px;
+  font-size: 11.5px;
+  padding: 3px 8px;
+}
+
+.pf-compact-stage.live {
+  border-color: var(--sig-warn-line);
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 2px var(--sig-warn-bg);
+}
+
+.pf-compact-arrow.live {
+  color: var(--sig-warn);
+  font-weight: 700;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pf-live-dot.active {
+    animation: pf-pulse-dot 1.8s ease-in-out infinite;
+  }
+  @keyframes pf-pulse-dot {
+    0%, 100% {
+      box-shadow: 0 0 0 0 rgba(148, 93, 20, 0.45);
+    }
+    50% {
+      box-shadow: 0 0 0 5px rgba(148, 93, 20, 0);
+    }
+  }
+  .pf-compact-arrow.live {
+    animation: pf-bounce-arrow 1.4s ease-in-out infinite;
+  }
+  @keyframes pf-bounce-arrow {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(2px); }
+  }
+}
+
+.pf-stream-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.pf-thread-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pf-thread-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px 13px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--bg-surface);
+  box-shadow: var(--sh-subtle);
+}
+
+.pf-thread-card.live {
+  border-color: var(--sig-warn-line);
+  box-shadow: 0 0 0 2px var(--sig-warn-bg), var(--sh-subtle);
+}
+
+.pf-thread-action {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.pf-thread-mini-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.pf-thread-mini-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.pf-thread-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.pf-thread-event {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  animation: pf-enter 160ms var(--ease);
+}
+
+.pf-thread-event-text {
+  color: var(--fg-body);
+  overflow-wrap: anywhere;
+}
+
+.pf-task-title-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+
+.pf-task-title-btn:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Task Story Drill-Down */
+
+.pf-story-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.pf-story-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+}
+
+.pf-story-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--sh-subtle);
+}
+
+.pf-story-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pf-story-goal {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--fg);
+  line-height: 1.5;
+}
+
+.pf-story-narrative {
+  font-size: 12.5px;
+  color: var(--fg-body);
+  line-height: 1.55;
+}
+
+.pf-stepper {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.pf-step {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.pf-step.done {
+  border-color: var(--sig-ok-line);
+  background: var(--sig-ok-bg);
+}
+
+.pf-step.active {
+  border-color: var(--sig-warn-line);
+  background: var(--sig-warn-bg);
+}
+
+.pf-step.err {
+  border-color: var(--sig-err-line);
+  background: var(--sig-err-bg);
+}
+
+.pf-step-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pf-step-num {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  color: var(--fg);
+}
+
+.pf-step.done .pf-step-num {
+  border-color: var(--sig-ok-line);
+  color: var(--sig-ok);
+}
+
+.pf-step.active .pf-step-num {
+  border-color: var(--sig-warn-line);
+  color: var(--sig-warn);
+}
+
+.pf-step.err .pf-step-num {
+  border-color: var(--sig-err-line);
+  color: var(--sig-err);
+}
+
+.pf-step-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.pf-step-sub {
+  font-size: 11px;
+  color: var(--fg-muted);
+  padding-left: 23px;
 }

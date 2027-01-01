@@ -79,8 +79,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       digest.length === expectedDigest.length &&
       crypto.timingSafeEqual(Buffer.from(digest, "utf8"), Buffer.from(expectedDigest, "utf8"));
 
-    const platforms = ["linux", "macos", "windows"];
-    const osOk = platforms.every((p) => {
+    const allowed = new Set(["linux", "macos", "windows"]);
+    const rawPlatforms = Array.isArray(receipt.requiredPlatforms) && receipt.requiredPlatforms.length > 0
+      ? receipt.requiredPlatforms
+      : ["linux", "macos", "windows"];
+    const platforms = Array.from(new Set(rawPlatforms.map((p) => String(p).toLowerCase())));
+    const platformsValid = platforms.length > 0 && platforms.every((p) => allowed.has(p));
+    const osOk = platformsValid && platforms.every((p) => {
       const entry = receipt.osResults?.[p];
       return entry && entry.status === "PASS" && entry.sha === expectedSha && Number(entry.exitCode) === 0;
     });

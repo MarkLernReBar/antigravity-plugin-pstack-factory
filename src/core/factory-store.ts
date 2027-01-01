@@ -18,6 +18,8 @@ import {
   detectDefaultBranch,
   ensureFactoryDir,
   expandTilde,
+  loadFactoryConfig,
+  resolveGitHookPath,
   runGit,
   validateSlug,
   writeJsonAtomic,
@@ -26,17 +28,20 @@ import {
   adjudicateTask,
   buildReviewPacket,
   initTask,
+  pruneAllSettledWorkspaces,
   validateSeatAssignment,
 } from "../../scripts/task-pipeline.mjs";
 import { enqueueCommit, initQueue, processNextBatch } from "../../scripts/merge-queue.mjs";
 import { adjudicateAb, collectJudgeOutputs, prepareAbSuite } from "../../scripts/skill-ab.mjs";
 import { runFactorySelfCheck } from "../../scripts/factory-check.mjs";
+import { AntigravityThreadStreamer } from "./thread-streamer.js";
 import type {
   ActiveRepoSnapshot,
   DecisionRow,
   EngineKind,
   GoalRow,
   LandedBatch,
+  LiveThreadSnapshot,
   PendingQueueItem,
   PrincipleCard,
   PstackHealth,
@@ -48,8 +53,10 @@ import type {
   SkillAbSnapshot,
   SkillAbTaskResult,
   TaskDetailPayload,
+  TaskLiveProgress,
   TaskSnapshot,
   TaskSubmissionDetail,
+  ThreadRole,
 } from "./types.js";
 
 interface RegistryFile {
@@ -200,34 +207,88 @@ function unescapeTsvDisplayCell(raw: string): string {
 }
 
 function humanizeTaskSlug(slug: string): string {
-  const cleaned = slug
+  const versionMatch = slug.match(/[-_]v(\d+)$/i);
+  const versionSuffix = versionMatch ? ` (v${versionMatch[1]})` : "";
+  const baseSlug = versionMatch ? slug.slice(0, -versionMatch[0].length) : slug;
+  const cleaned = baseSlug
     .replace(/^(feat|coord|perf)-/i, "")
     .replace(/[-_]+/g, " ")
     .trim();
   if (!cleaned) return slug;
-  const spaced = cleaned.replace(/\b(ci|os|ui|ux|api|mcp|tsv|sha|pr|prs|ab)\b/gi, (m) =>
-    m.toUpperCase(),
-  );
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+  const formatted = cleaned
+    .replace(/\b(ui|ci|db|ret|dp|rc)(\d+)\b/gi, (_, p, n) => `${String(p).toUpperCase()}-${n}`)
+    .replace(/\bg(\d+)\b/gi, (_, n) => `G-${n}`)
+    .replace(/\bp(\d+)\b/gi, (_, n) => `P-${n}`)
+    .replace(/\b(\d+)mib\b/gi, (_, n) => `${n} MiB`)
+    .replace(/\b(\d+)mb\b/gi, (_, n) => `${n} MB`)
+    .replace(/\b(\d+)kb\b/gi, (_, n) => `${n} KB`)
+    .replace(
+      /\b(ci|os|ui|ux|api|mcp|tsv|sha|pr|prs|ab|pii|sql|ssr|dom|css|js|ts|tsx)\b/gi,
+      (m) => m.toUpperCase(),
+    );
+  const titled = formatted.charAt(0).toUpperCase() + formatted.slice(1);
+  return `${titled}${versionSuffix}`;
 }
 
-function extractBriefSummary(taskDir: string): string {
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function truncateAtWord(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const cut = text.slice(0, maxLen - 1);
+  const lastSpace = cut.lastIndexOf(" ");
+  const safe = lastSpace > maxLen * 0.6 ? cut.slice(0, lastSpace) : cut;
+  return `${safe.replace(/[,:;.\-–—(\s]+$/, "")}…`;
+}
+
+function extractPlainGoalFromBrief(raw: string, maxLen = 190): string {
+  const specIdx = raw.search(/^##\s+Specification\b/mi);
+  const body = specIdx >= 0 ? raw.slice(specIdx).replace(/^##\s+Specification\b.*$/mi, "") : raw;
+
+  // Prefer explicit "## Goal" or "Goal (...):" line if present
+  const explicitGoalMatch = body.match(/(?:^|\n)(?:##\s*Goal\s*\n+|[-*\s]*\**Goal(?:\s*\([^)]*\))?\**:?\s*)(.+)/i);
+  if (explicitGoalMatch && explicitGoalMatch[1]) {
+    const cleaned = stripInlineMarkdown(explicitGoalMatch[1]);
+    if (cleaned.length >= 16) return truncateAtWord(cleaned, maxLen);
+  }
+
+  for (const line of body.split(/\r?\n/)) {
+    const trimmed = line.trim().replace(/^[-*]\s+/, "").replace(/^#+\s+/, "");
+    if (!trimmed) continue;
+    if (/^Work strictly inside your assigned/i.test(trimmed)) continue;
+    if (/^Follow docs\/design-principles\.md/i.test(trimmed)) continue;
+    if (/^Address every required defect/i.test(trimmed)) continue;
+    if (/^(?:CRITICAL\s+ISOLATION\s+WARNING|ISOLATION\s+WARNING|WARNING|ENVIRONMENT|SETUP):?/i.test(trimmed)) continue;
+    if (/^(?:Use\s+PY=|export\s+|PYTHONPATH=|PY=|cd\s+|Confirm\s+\w+\.__file__)/i.test(trimmed)) continue;
+    if (/^Your assigned isolated workspace/i.test(trimmed)) continue;
+    const cleaned = stripInlineMarkdown(
+      trimmed
+        .replace(/^Goal\s*\([^)]*\)\s*:\s*/i, "")
+        .replace(/^Goal\s*:\s*/i, ""),
+    );
+    if (!cleaned || cleaned.length < 10) continue;
+    return truncateAtWord(cleaned, maxLen);
+  }
+  return "";
+}
+
+function extractBriefSummary(taskDir: string, privateDir: string): string {
   for (const cand of [
+    join(privateDir, "brief.md"),
     join(taskDir, "brief.md"),
     join(taskDir, "review", "brief.md"),
     join(taskDir, "prompt-alpha.md"),
   ]) {
     if (!existsSync(cand)) continue;
     const raw = readFileSync(cand, "utf8");
-    const specIdx = raw.search(/^##\s+Specification\b/mi);
-    const body = specIdx >= 0 ? raw.slice(specIdx).replace(/^##\s+Specification\b.*$/mi, "") : raw;
-    for (const line of body.split(/\r?\n/)) {
-      const trimmed = line.trim().replace(/^[-*]\s+/, "").replace(/^#+\s+/, "");
-      if (!trimmed) continue;
-      if (/^Work strictly inside your assigned/i.test(trimmed)) continue;
-      if (/^Follow docs\/design-principles\.md/i.test(trimmed)) continue;
-      return trimmed.length > 160 ? `${trimmed.slice(0, 157)}...` : trimmed;
-    }
+    const goal = extractPlainGoalFromBrief(raw, 150);
+    if (goal) return goal;
   }
   return "";
 }
@@ -239,33 +300,61 @@ function parseDecisionsTsv(filePath: string): DecisionRow[] {
   if (lines.length <= 1) return [];
   const rows: DecisionRow[] = [];
   for (const line of lines.slice(1)) {
-    const [ts = "", phase = "", decision = "", why = "", evidence = "", result = ""] =
-      line.split("\t");
-    rows.push({
-      ts: unescapeTsvDisplayCell(ts),
-      phase: unescapeTsvDisplayCell(phase),
-      decision: unescapeTsvDisplayCell(decision),
-      why: unescapeTsvDisplayCell(why),
-      evidence: unescapeTsvDisplayCell(evidence),
-      result: unescapeTsvDisplayCell(result),
-    });
+    const cols = line.split("\t").map(unescapeTsvDisplayCell);
+    // Auto-repair legacy malformed 4-column rows: ts \t taskId \t REJECTED|ADMITTED \t reason
+    if (cols.length === 4 && /^(REJECTED|ADMITTED|LANDED|PASS|FAIL)$/i.test(cols[2] ?? "")) {
+      const status = (cols[2] ?? "").toUpperCase();
+      const slug = cols[1] ?? "";
+      const detail = cols[3] ?? "";
+      rows.push({
+        ts: cols[0] ?? "",
+        phase: "task-adjudicate",
+        decision: `${status === "ADMITTED" ? "Approved" : "Rejected"} ${slug}`,
+        why: detail,
+        evidence: `task=${slug}`,
+        result: status,
+      });
+      continue;
+    }
+    const [ts = "", phase = "", decision = "", why = "", evidence = "", result = ""] = cols;
+    rows.push({ ts, phase, decision, why, evidence, result });
   }
   return rows.sort((a, b) => b.ts.localeCompare(a.ts));
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function scoreScaleOf(score: number): 10 | 100 {
+  return score > 10 ? 100 : 10;
+}
+
+function chainKeyFromTask(taskId: string, parentByTask: Map<string, string | null>): string {
+  let cur = taskId;
+  const seen = new Set<string>();
+  while (parentByTask.get(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    cur = parentByTask.get(cur)!;
+  }
+  return cur.replace(/[-_]v\d+$/i, "");
 }
 
 export class FactoryStore {
   readonly dataDir: string;
   readonly pluginRoot: string;
   readonly pstackDir: string;
+  readonly threadStreamer: AntigravityThreadStreamer;
   private readonly registryPath: string;
 
-  constructor(opts: { dataDir: string; pluginRoot?: string; pstackDir?: string }) {
+  constructor(opts: { dataDir: string; pluginRoot?: string; pstackDir?: string; brainDir?: string }) {
     this.dataDir = resolveUserPath(opts.dataDir);
     this.pluginRoot = opts.pluginRoot ? resolveUserPath(opts.pluginRoot) : resolvePluginRoot();
     this.pstackDir =
       opts.pstackDir ??
       process.env.PSTACK_PLUGIN_DIR ??
       join(homedir(), ".gemini", "config", "plugins", "pstack");
+    this.threadStreamer = new AntigravityThreadStreamer(opts.brainDir);
     this.registryPath = join(this.dataDir, "registry.json");
     mkdirSync(this.dataDir, { recursive: true });
   }
@@ -384,14 +473,13 @@ export class FactoryStore {
     }
     const installed: string[] = [];
     if (opts.prePushHook) {
-      const hookDir = join(absPath, ".git", "hooks");
-      mkdirSync(hookDir, { recursive: true });
-      const dest = join(hookDir, "pre-push");
+      const dest = resolveGitHookPath(absPath, "pre-push");
+      mkdirSync(dirname(dest), { recursive: true });
       if (existsSync(dest) && !opts.force) {
         const existingContent = readFileSync(dest, "utf8");
         if (!existingContent.includes("PSTACK_FACTORY_QUEUE_TICKET")) {
           throw new Error(
-            `CUSTOM_HOOK_EXISTS: Existing custom .git/hooks/pre-push detected at ${dest}. Confirm overwrite to replace it.`,
+            `CUSTOM_HOOK_EXISTS: Existing custom pre-push hook detected at ${dest}. Confirm overwrite to replace it.`,
           );
         }
       }
@@ -488,9 +576,12 @@ export class FactoryStore {
     const absPath = resolveUserPath(repoPath);
     const safeId = validateSlug(taskId, "task-id");
     const tasksRoot = join(absPath, ".pstack-factory", "tasks");
+    const privateTasksRoot = join(absPath, ".pstack-factory", "private", "tasks");
     const taskDir = assertWithinDir(tasksRoot, join(tasksRoot, safeId), "taskDir");
+    const privateDir = assertWithinDir(privateTasksRoot, join(privateTasksRoot, safeId), "privateTaskDir");
 
     const briefCandidates = [
+      join(privateDir, "brief.md"),
       join(taskDir, "brief.md"),
       join(taskDir, "review", "brief.md"),
       join(taskDir, "prompt-alpha.md"),
@@ -502,6 +593,10 @@ export class FactoryStore {
         break;
       }
     }
+
+    const durableMeta = safeReadJson<{
+      submissions?: TaskSubmissionDetail[];
+    }>(join(privateDir, "review-packet-meta.json"));
 
     const packetCandidates = [
       join(taskDir, "review", "review-packet.json"),
@@ -524,32 +619,36 @@ export class FactoryStore {
     }
 
     const MAX_PREVIEW_CHARS = 12000;
-    const submissions: TaskSubmissionDetail[] = (packet?.submissions ?? []).map((sub) => {
-      let diffPreview = "";
-      let diffTruncated = false;
-      if (sub.diffFile && existsSync(sub.diffFile)) {
-        const full = readFileSync(sub.diffFile, "utf8");
-        if (full.length > MAX_PREVIEW_CHARS) {
-          diffPreview = `${full.slice(0, MAX_PREVIEW_CHARS)}\n... [truncated]`;
-          diffTruncated = true;
-        } else {
-          diffPreview = full;
-        }
-      }
-      return {
-        label: sub.label,
-        commitSha: sub.commitSha,
-        commitCount: sub.commitCount ?? 1,
-        diffStat: sub.diffStat ?? "",
-        diffPreview,
-        diffTruncated,
-      };
-    });
+    const submissions: TaskSubmissionDetail[] = packet?.submissions?.length
+      ? packet.submissions.map((sub) => {
+          let diffPreview = "";
+          let diffTruncated = false;
+          if (sub.diffFile && existsSync(sub.diffFile)) {
+            const full = readFileSync(sub.diffFile, "utf8");
+            if (full.length > MAX_PREVIEW_CHARS) {
+              diffPreview = `${full.slice(0, MAX_PREVIEW_CHARS)}\n... [truncated]`;
+              diffTruncated = true;
+            } else {
+              diffPreview = full;
+            }
+          }
+          return {
+            label: sub.label,
+            commitSha: sub.commitSha,
+            commitCount: sub.commitCount ?? 1,
+            diffStat: sub.diffStat ?? "",
+            diffPreview,
+            diffTruncated,
+          };
+        })
+      : (durableMeta?.submissions ?? []);
 
     const loadVerdict = (
       seat: "reviewer1" | "reviewer2",
       fileName: string,
     ): ReviewerVerdictDetail | null => {
+      const pathPriv = join(privateDir, fileName);
+      const pathPub = join(taskDir, fileName);
       const raw = safeReadJson<{
         model?: string;
         preferred?: string;
@@ -563,13 +662,15 @@ export class FactoryStore {
             notes?: string;
           }
         >;
-      }>(join(taskDir, fileName));
-      if (!raw || !raw.submissions) return null;
+      }>(existsSync(pathPriv) ? pathPriv : pathPub);
+      if (!raw || !raw.submissions || Array.isArray(raw.submissions)) return null;
       const mapped: ReviewerVerdictDetail["submissions"] = {};
       for (const [label, v] of Object.entries(raw.submissions)) {
+        const numericScore = Number(v.score) || 0;
         mapped[label] = {
           status: v.status ?? "UNKNOWN",
-          score: Number(v.score) || 0,
+          score: numericScore,
+          scoreScale: scoreScaleOf(numericScore),
           commandsRun: Array.isArray(v.commandsRun) ? v.commandsRun.map(String) : [],
           blockingFindings: Array.isArray(v.blockingFindings)
             ? v.blockingFindings.map(String)
@@ -585,15 +686,111 @@ export class FactoryStore {
       };
     };
 
+    const r1 = loadVerdict("reviewer1", "verdict-reviewer-1.json");
+    const r2 = loadVerdict("reviewer2", "verdict-reviewer-2.json");
+    const workspacesPruned =
+      !existsSync(join(taskDir, "builders")) && !existsSync(join(taskDir, "review", "submission-1"));
+
+    let reconciledNote: string | null = null;
+    if (!r1 && !r2 && !brief) {
+      const decisions = parseDecisionsTsv(join(absPath, ".pstack-factory", "decisions.tsv"));
+      const slugRx = new RegExp(`(^|[^a-z0-9._-])${escapeRegExp(safeId)}($|[^a-z0-9._-])`, "i");
+      const matched = decisions.find(
+        (d) =>
+          (d.phase === "task-adjudicate" || d.result === "ADMITTED" || d.result === "REJECTED") &&
+          (slugRx.test(d.decision) || slugRx.test(d.evidence)),
+      );
+      if (matched) {
+        reconciledNote = `${matched.decision}${matched.why ? ` — ${matched.why}` : ""}`;
+      } else if (workspacesPruned) {
+        reconciledNote = "Temporary builder and review workspaces were cleaned up from disk.";
+      }
+    }
+
+    const manifest =
+      safeReadJson<{ wall?: { alphaWorktree?: string; betaWorktree?: string | null } }>(
+        join(privateDir, "manifest.json"),
+      ) ??
+      safeReadJson<{ wall?: { alphaWorktree?: string; betaWorktree?: string | null } }>(
+        join(taskDir, "manifest.json"),
+      );
+    const threadMatch = this.threadStreamer.getThreadsForRepo(absPath, [
+      {
+        taskId: safeId,
+        alphaWorktreeName: manifest?.wall?.alphaWorktree ? basename(manifest.wall.alphaWorktree) : null,
+        betaWorktreeName: manifest?.wall?.betaWorktree ? basename(manifest.wall.betaWorktree) : null,
+      },
+    ]);
+    const taskThreads = threadMatch.byTask[safeId] ?? {};
+
     return {
       taskId: safeId,
       brief,
+      plainGoal: brief ? extractPlainGoalFromBrief(brief, 240) : "",
+      reconciledNote,
+      workspacesPruned,
       submissions,
       verdicts: {
-        reviewer1: loadVerdict("reviewer1", "verdict-reviewer-1.json"),
-        reviewer2: loadVerdict("reviewer2", "verdict-reviewer-2.json"),
+        reviewer1: r1,
+        reviewer2: r2,
+      },
+      threads: {
+        builderA: taskThreads.builderA ?? null,
+        builderB: taskThreads.builderB ?? null,
+        reviewer1: taskThreads.reviewer1 ?? null,
+        reviewer2: taskThreads.reviewer2 ?? null,
       },
     };
+  }
+
+  getLiveThreads(repoPath: string): {
+    coordinator: LiveThreadSnapshot | null;
+    byTask: Record<string, Partial<Record<Exclude<ThreadRole, "coordinator">, LiveThreadSnapshot>>>;
+    activeCount: number;
+  } {
+    const absPath = resolveUserPath(repoPath);
+    const tasksDir = join(absPath, ".pstack-factory", "tasks");
+    const privateTasksDir = join(absPath, ".pstack-factory", "private", "tasks");
+    const names = new Set<string>();
+    if (existsSync(privateTasksDir)) {
+      for (const n of readdirSync(privateTasksDir)) names.add(n);
+    }
+    if (existsSync(tasksDir)) {
+      for (const n of readdirSync(tasksDir)) names.add(n);
+    }
+    const taskSpecs: Array<{
+      taskId: string;
+      alphaWorktreeName: string | null;
+      betaWorktreeName: string | null;
+    }> = [];
+    for (const name of names) {
+      const m =
+        safeReadJson<{ taskId: string; wall?: { alphaWorktree?: string; betaWorktree?: string | null } }>(
+          join(privateTasksDir, name, "manifest.json"),
+        ) ??
+        safeReadJson<{ taskId: string; wall?: { alphaWorktree?: string; betaWorktree?: string | null } }>(
+          join(tasksDir, name, "manifest.json"),
+        );
+      if (!m) continue;
+      taskSpecs.push({
+        taskId: m.taskId,
+        alphaWorktreeName: m.wall?.alphaWorktree ? basename(m.wall.alphaWorktree) : null,
+        betaWorktreeName: m.wall?.betaWorktree ? basename(m.wall.betaWorktree) : null,
+      });
+    }
+    const res = this.threadStreamer.getThreadsForRepo(absPath, taskSpecs);
+    const runningSubagents = Object.values(res.byTask).reduce(
+      (acc, b) => acc + Object.values(b).filter((t) => t?.status === "running").length,
+      0,
+    );
+    const activeCount = (res.coordinator?.status === "running" ? 1 : 0) + runningSubagents;
+    return { coordinator: res.coordinator, byTask: res.byTask, activeCount };
+  }
+
+  pruneSettledTasks(repoPath: string): { prunedCount: number } {
+    const absPath = resolveUserPath(repoPath);
+    const res = pruneAllSettledWorkspaces({ repoDir: absPath });
+    return { prunedCount: res.prunedTasks.length };
   }
 
   inspectRepo(repoPath: string): ActiveRepoSnapshot {
@@ -614,9 +811,17 @@ export class FactoryStore {
 
     const detectedBranch = isGitRepo ? detectDefaultBranch(absPath) : "main";
     const targetMainBranch = rawQueue?.mainBranch ?? detectedBranch;
+    let requiredPlatforms: string[] = ["linux", "macos", "windows"];
+    try {
+      requiredPlatforms = loadFactoryConfig(absPath).requiredPlatforms;
+    } catch {
+      requiredPlatforms = ["linux", "macos", "windows"];
+    }
 
     let branch = "n/a";
+    let headSha = "";
     let mainSha = "";
+    let aheadOfMain = 0;
     if (isGitRepo) {
       try {
         branch = runGit(absPath, ["symbolic-ref", "--short", "HEAD"]);
@@ -624,12 +829,26 @@ export class FactoryStore {
         branch = "detached";
       }
       try {
+        headSha = runGit(absPath, ["rev-parse", "--short=10", "HEAD"]);
+      } catch {
+        headSha = "unborn";
+      }
+      try {
         mainSha = runGit(absPath, ["rev-parse", "--short=10", targetMainBranch]);
       } catch {
+        mainSha = headSha || "unborn";
+      }
+      if (
+        branch !== targetMainBranch &&
+        headSha &&
+        headSha !== "unborn" &&
+        mainSha &&
+        mainSha !== "unborn"
+      ) {
         try {
-          mainSha = runGit(absPath, ["rev-parse", "--short=10", "HEAD"]);
+          aheadOfMain = Number(runGit(absPath, ["rev-list", "--count", `${targetMainBranch}..HEAD`])) || 0;
         } catch {
-          mainSha = "unborn";
+          aheadOfMain = 0;
         }
       }
     }
@@ -676,6 +895,7 @@ export class FactoryStore {
       ? {
           initialized: true,
           mainBranch: targetMainBranch,
+          requiredPlatforms,
           maxBatchSize: rawQueue.maxBatchSize ?? 3,
           batchesRun: rawQueue.batchesRun ?? 0,
           pending: rawQueue.pending ?? [],
@@ -685,6 +905,7 @@ export class FactoryStore {
       : {
           initialized: false,
           mainBranch: targetMainBranch,
+          requiredPlatforms,
           maxBatchSize: 3,
           batchesRun: 0,
           pending: [],
@@ -695,15 +916,18 @@ export class FactoryStore {
     const mainVerifiedByReceipt = Boolean(
       mainSha &&
         mainSha !== "unborn" &&
-        queue.landed.some(
-          (b) =>
-            b.landingSha.startsWith(mainSha) &&
-            b.osResults?.linux?.status === "PASS" &&
-            b.osResults?.macos?.status === "PASS" &&
-            b.osResults?.windows?.status === "PASS",
-        ),
+        queue.landed.some((b) => {
+          if (!b.landingSha.startsWith(mainSha)) return false;
+          const reqPlats = (
+            Array.isArray(b.requiredPlatforms) && b.requiredPlatforms.length > 0
+              ? b.requiredPlatforms
+              : ["linux", "macos", "windows"]
+          ) as Array<"linux" | "macos" | "windows">;
+          return reqPlats.every((p) => b.osResults?.[p]?.status === "PASS");
+        }),
     );
 
+    const decisions = parseDecisionsTsv(join(absPath, ".pstack-factory", "decisions.tsv"));
     const pendingTaskIds = new Set(queue.pending.map((i) => i.taskId));
     const landedTaskIds = new Set(queue.landed.flatMap((b) => b.commits.map((c) => c.taskId)));
     const evictedTaskIds = new Set(queue.rejected.map((r) => r.taskId));
@@ -719,64 +943,178 @@ export class FactoryStore {
       for (const name of readdirSync(tasksDir)) taskNames.add(name);
     }
 
-    const tasks: TaskSnapshot[] = [];
+    interface ManifestShape {
+      taskId: string;
+      engine: EngineKind;
+      baseSha: string;
+      revisionBaseSha?: string | null;
+      parentTaskId?: string | null;
+      seats: { builderA: string; builderB: string; reviewer1: string; reviewer2: string };
+      wall?: { alphaWorktree?: string; betaWorktree?: string | null };
+      createdAt: string;
+    }
+
+    const manifests = new Map<string, ManifestShape>();
+    const parentByTask = new Map<string, string | null>();
     for (const name of taskNames) {
       const dir = join(tasksDir, name);
       const privDir = join(privateTasksDir, name);
       const manifest =
-        safeReadJson<{
-          taskId: string;
-          engine: EngineKind;
-          baseSha: string;
-          seats: { builderA: string; builderB: string; reviewer1: string; reviewer2: string };
-          createdAt: string;
-        }>(join(privDir, "manifest.json")) ??
-        safeReadJson<{
-          taskId: string;
-          engine: EngineKind;
-          baseSha: string;
-          seats: { builderA: string; builderB: string; reviewer1: string; reviewer2: string };
-          createdAt: string;
-        }>(join(dir, "manifest.json"));
+        safeReadJson<ManifestShape>(join(privDir, "manifest.json")) ??
+        safeReadJson<ManifestShape>(join(dir, "manifest.json"));
       if (!manifest) continue;
+      manifests.set(manifest.taskId, manifest);
+      parentByTask.set(manifest.taskId, manifest.parentTaskId ?? null);
+    }
+
+    // Reconcile historical outcomes from decisions.tsv when public workspaces were cleaned
+    const logOutcomeByTask = new Map<string, DecisionRow>();
+    for (const row of decisions) {
+      if (
+        row.phase !== "task-adjudicate" &&
+        row.result !== "ADMITTED" &&
+        row.result !== "REJECTED"
+      ) {
+        continue;
+      }
+      for (const tid of manifests.keys()) {
+        if (logOutcomeByTask.has(tid)) continue;
+        const slugRx = new RegExp(`(^|[^a-z0-9._-])${escapeRegExp(tid)}($|[^a-z0-9._-])`, "i");
+        if (slugRx.test(row.decision) || slugRx.test(row.evidence)) {
+          logOutcomeByTask.set(tid, row);
+        }
+      }
+    }
+
+    type RawVerdictFile = {
+      model?: string;
+      submissions?: Record<
+        string,
+        {
+          status?: string;
+          score?: number;
+          commandsRun?: string[];
+          blockingFindings?: string[];
+        }
+      >;
+    };
+
+    const summarizeVerdictFile = (raw: RawVerdictFile | null): {
+      summary: ReviewerSummary | null;
+      findings: string[];
+    } => {
+      if (!raw || !raw.submissions || Array.isArray(raw.submissions)) {
+        return { summary: null, findings: [] };
+      }
+      let anyPass = false;
+      let bestScore = -1;
+      let cmds = 0;
+      const findings: string[] = [];
+      for (const [label, sub] of Object.entries(raw.submissions)) {
+        const sc = Number(sub.score) || 0;
+        cmds += Array.isArray(sub.commandsRun) ? sub.commandsRun.length : 0;
+        if (sub.status === "PASS") {
+          anyPass = true;
+          if (sc > bestScore) bestScore = sc;
+        } else {
+          if (Array.isArray(sub.blockingFindings)) {
+            for (const f of sub.blockingFindings) {
+              if (String(f).trim()) findings.push(`${label}: ${String(f).trim()}`);
+            }
+          }
+          if (bestScore < 0 || sc > bestScore) bestScore = sc;
+        }
+      }
+      const finalScore = bestScore >= 0 ? bestScore : 0;
+      return {
+        summary: {
+          model: raw.model ?? "unknown",
+          status: anyPass ? "PASS" : "FAIL",
+          score: finalScore,
+          scoreScale: scoreScaleOf(finalScore),
+          commandsCount: cmds,
+          blockingCount: findings.length,
+        },
+        findings,
+      };
+    };
+
+    const tasks: TaskSnapshot[] = [];
+    for (const manifest of manifests.values()) {
+      const dir = join(tasksDir, manifest.taskId);
+      const privDir = join(privateTasksDir, manifest.taskId);
 
       let seatsValid = false;
       try {
-        validateSeatAssignment(manifest.seats);
+        validateSeatAssignment(manifest.seats, { allowWeakReviewer: true });
         seatsValid = true;
       } catch {
         seatsValid = false;
       }
 
       const hasPacket =
+        existsSync(join(privDir, "review-packet-meta.json")) ||
         existsSync(join(dir, "review", "review-packet.json")) ||
         existsSync(join(dir, "review-packet.json"));
-      const hasBothVerdicts =
-        existsSync(join(dir, "verdict-reviewer-1.json")) &&
-        existsSync(join(dir, "verdict-reviewer-2.json"));
-      const admissionPath = join(dir, "admission.json");
-      const admission = safeReadJson<{
-        winnerSeat?: string;
-        winningSubmission?: string;
-        commitSha?: string;
-        combinedScore?: number;
-        verdicts?: {
-          reviewer1?: {
-            model: string;
-            status: string;
-            score: number;
-            commandsRun?: string[];
-            blockingFindings?: string[];
-          };
-          reviewer2?: {
-            model: string;
-            status: string;
-            score: number;
-            commandsRun?: string[];
-            blockingFindings?: string[];
-          };
+
+      const v1Path = existsSync(join(privDir, "verdict-reviewer-1.json"))
+        ? join(privDir, "verdict-reviewer-1.json")
+        : join(dir, "verdict-reviewer-1.json");
+      const v2Path = existsSync(join(privDir, "verdict-reviewer-2.json"))
+        ? join(privDir, "verdict-reviewer-2.json")
+        : join(dir, "verdict-reviewer-2.json");
+      const v1Raw = safeReadJson<RawVerdictFile>(v1Path);
+      const v2Raw = safeReadJson<RawVerdictFile>(v2Path);
+      const hasBothVerdicts = Boolean(v1Raw && v2Raw);
+
+      const durableAdmissionPath = join(privDir, "admission.json");
+      const publicAdmissionPath = join(dir, "admission.json");
+      const resolvedAdmissionPath = existsSync(durableAdmissionPath)
+        ? durableAdmissionPath
+        : existsSync(publicAdmissionPath)
+          ? publicAdmissionPath
+          : null;
+      const admission = resolvedAdmissionPath
+        ? safeReadJson<{
+            winnerSeat?: string;
+            winningSubmission?: string;
+            commitSha?: string;
+            combinedScore?: number;
+            verdicts?: {
+              reviewer1?: {
+                model: string;
+                status: string;
+                score: number;
+                commandsRun?: string[];
+                blockingFindings?: string[];
+              };
+              reviewer2?: {
+                model: string;
+                status: string;
+                score: number;
+                commandsRun?: string[];
+                blockingFindings?: string[];
+              };
+            };
+          }>(resolvedAdmissionPath)
+        : null;
+
+      const outcome = safeReadJson<{
+        status?: "ADMITTED" | "REJECTED";
+        winnerSeat?: string | null;
+        winningSubmission?: string | null;
+        commitSha?: string | null;
+        combinedScore?: number | null;
+        reviewers?: {
+          reviewer1?: ReviewerSummary;
+          reviewer2?: ReviewerSummary;
         };
-      }>(admissionPath);
+        blockingFindings?: string[];
+      }>(join(privDir, "outcome.json"));
+
+      const logRow = logOutcomeByTask.get(manifest.taskId) ?? null;
+      const hasBuilderWorkspace = existsSync(join(dir, "builders"));
+      const hasReviewWorkspace = existsSync(join(dir, "review"));
 
       const toRev = (
         v?: {
@@ -784,31 +1122,119 @@ export class FactoryStore {
           status: string;
           score: number;
           commandsRun?: string[];
+          commandsCount?: number;
           blockingFindings?: string[];
+          blockingCount?: number;
         } | null,
-      ): ReviewerSummary | null =>
-        v
-          ? {
-              model: v.model,
-              status: v.status,
-              score: v.score,
-              commandsCount: v.commandsRun?.length ?? 0,
-              blockingCount: v.blockingFindings?.length ?? 0,
-            }
-          : null;
+      ): ReviewerSummary | null => {
+        if (!v) return null;
+        const sc = Number(v.score) || 0;
+        return {
+          model: v.model,
+          status: v.status,
+          score: sc,
+          scoreScale: scoreScaleOf(sc),
+          commandsCount: v.commandsCount ?? v.commandsRun?.length ?? 0,
+          blockingCount: v.blockingCount ?? v.blockingFindings?.length ?? 0,
+        };
+      };
 
-      let stage: TaskSnapshot["stage"] = "building";
+      let stage: TaskSnapshot["stage"] = "archived";
+      let reconciledFromLog = false;
       if (landedTaskIds.has(manifest.taskId)) stage = "landed";
       else if (pendingTaskIds.has(manifest.taskId)) stage = "queued";
       else if (evictedTaskIds.has(manifest.taskId)) stage = "evicted";
-      else if (admission) stage = "admitted";
-      else if (hasBothVerdicts) stage = "rejected";
-      else if (hasPacket) stage = "reviewing";
+      else if (admission || outcome?.status === "ADMITTED") stage = "admitted";
+      else if (outcome?.status === "REJECTED" || hasBothVerdicts) stage = "rejected";
+      else if (logRow?.result?.toUpperCase() === "ADMITTED") {
+        stage = "admitted";
+        reconciledFromLog = true;
+      } else if (logRow?.result?.toUpperCase() === "REJECTED") {
+        stage = "rejected";
+        reconciledFromLog = true;
+      } else if (hasPacket && hasReviewWorkspace) stage = "reviewing";
+      else if (hasBuilderWorkspace) stage = "building";
+      else stage = "archived";
+
+      let rev1Summary = toRev(admission?.verdicts?.reviewer1 ?? outcome?.reviewers?.reviewer1);
+      let rev2Summary = toRev(admission?.verdicts?.reviewer2 ?? outcome?.reviewers?.reviewer2);
+      let blockingSummary: string[] = Array.isArray(outcome?.blockingFindings)
+        ? outcome.blockingFindings.slice(0, 4)
+        : [];
+
+      if (!rev1Summary && v1Raw) {
+        const parsed = summarizeVerdictFile(v1Raw);
+        rev1Summary = parsed.summary;
+        if (blockingSummary.length === 0) blockingSummary.push(...parsed.findings);
+      }
+      if (!rev2Summary && v2Raw) {
+        const parsed = summarizeVerdictFile(v2Raw);
+        rev2Summary = parsed.summary;
+        if (blockingSummary.length === 0) blockingSummary.push(...parsed.findings);
+      }
+      if (
+        blockingSummary.length === 0 &&
+        stage === "rejected" &&
+        logRow?.why &&
+        !/Both Reviewer 1 and Reviewer 2 must PASS/i.test(logRow.why)
+      ) {
+        blockingSummary = [logRow.why];
+      }
+      blockingSummary = blockingSummary.slice(0, 3);
+
+      let liveProgress: TaskLiveProgress | null = null;
+      if (stage === "building" || stage === "reviewing") {
+        const minSha = manifest.revisionBaseSha || manifest.baseSha;
+        const checkCommitted = (wt?: string | null): boolean => {
+          if (!wt || !existsSync(wt)) return false;
+          try {
+            const cur = runGit(wt, ["rev-parse", "HEAD"]);
+            return cur !== minSha;
+          } catch {
+            return false;
+          }
+        };
+        const mtimes = [Date.parse(manifest.createdAt) || 0];
+        for (const p of [
+          join(dir, "review", "review-packet.json"),
+          v1Path,
+          v2Path,
+          manifest.wall?.alphaWorktree ? join(manifest.wall.alphaWorktree, ".git", "logs", "HEAD") : "",
+          manifest.wall?.betaWorktree ? join(manifest.wall.betaWorktree, ".git", "logs", "HEAD") : "",
+        ]) {
+          if (p && existsSync(p)) {
+            try {
+              mtimes.push(statSync(p).mtimeMs);
+            } catch {
+              // Ignore stat error.
+            }
+          }
+        }
+        const latestMs = Math.max(...mtimes);
+        liveProgress = {
+          builderACommitted: hasPacket || checkCommitted(manifest.wall?.alphaWorktree),
+          builderBCommitted:
+            manifest.wall?.betaWorktree === null
+              ? null
+              : hasPacket || checkCommitted(manifest.wall?.betaWorktree),
+          reviewer1Done: Boolean(v1Raw),
+          reviewer2Done: Boolean(v2Raw),
+          lastActivityAt: latestMs > 0 ? new Date(latestMs).toISOString() : manifest.createdAt,
+          workspacesPresent: hasBuilderWorkspace || hasReviewWorkspace,
+        };
+      }
+
+      const chainKey = chainKeyFromTask(manifest.taskId, parentByTask);
+      const briefSummary = extractBriefSummary(dir, privDir);
 
       tasks.push({
         taskId: manifest.taskId,
         title: humanizeTaskSlug(manifest.taskId),
-        summary: extractBriefSummary(dir),
+        summary:
+          briefSummary ||
+          (reconciledFromLog && logRow?.why && !/Both Reviewer 1/i.test(logRow.why)
+            ? truncateAtWord(stripInlineMarkdown(logRow.why), 145)
+            : ""),
         engine: manifest.engine,
         baseSha: manifest.baseSha.slice(0, 10),
         seats: manifest.seats,
@@ -817,18 +1243,65 @@ export class FactoryStore {
         stage,
         hasPacket,
         hasAdmission: Boolean(admission),
-        winnerSeat: admission?.winnerSeat ?? null,
-        winningSubmission: admission?.winningSubmission ?? null,
-        commitSha: admission?.commitSha ? admission.commitSha.slice(0, 10) : null,
-        combinedScore: admission?.combinedScore ?? null,
+        parentTaskId: manifest.parentTaskId ?? null,
+        chainKey,
+        attemptNumber: 1,
+        chainSize: 1,
+        reconciledFromLog,
+        liveProgress,
+        blockingSummary,
+        winnerSeat: admission?.winnerSeat ?? outcome?.winnerSeat ?? null,
+        winningSubmission: admission?.winningSubmission ?? outcome?.winningSubmission ?? null,
+        commitSha: (admission?.commitSha ?? outcome?.commitSha)?.slice(0, 10) ?? null,
+        combinedScore: admission?.combinedScore ?? outcome?.combinedScore ?? null,
         reviewers: {
-          reviewer1: toRev(admission?.verdicts?.reviewer1),
-          reviewer2: toRev(admission?.verdicts?.reviewer2),
+          reviewer1: rev1Summary,
+          reviewer2: rev2Summary,
         },
-        admissionPath: admission ? admissionPath : null,
+        admissionPath: admission ? resolvedAdmissionPath : null,
+      });
+    }
+
+    // Assign retry-chain attempt numbers chronologically and archive superseded stale attempts
+    const chains = new Map<string, TaskSnapshot[]>();
+    for (const t of tasks) {
+      const list = chains.get(t.chainKey) ?? [];
+      list.push(t);
+      chains.set(t.chainKey, list);
+    }
+    const STALE_ACTIVE_MS = 6 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    for (const group of chains.values()) {
+      group.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      group.forEach((t, idx) => {
+        t.attemptNumber = idx + 1;
+        t.chainSize = group.length;
+        const isSuperseded = idx < group.length - 1;
+        const lastActMs = Date.parse(t.liveProgress?.lastActivityAt ?? t.createdAt) || 0;
+        const isAbandonedStale = lastActMs > 0 && nowMs - lastActMs > STALE_ACTIVE_MS;
+        if ((t.stage === "building" || t.stage === "reviewing") && (isSuperseded || isAbandonedStale)) {
+          t.stage = "archived";
+          t.liveProgress = null;
+        }
       });
     }
     tasks.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const threadSpecs = Array.from(manifests.values()).map((m) => ({
+      taskId: m.taskId,
+      alphaWorktreeName: m.wall?.alphaWorktree ? basename(m.wall.alphaWorktree) : null,
+      betaWorktreeName: m.wall?.betaWorktree ? basename(m.wall.betaWorktree) : null,
+    }));
+    const threadRes = this.threadStreamer.getThreadsForRepo(absPath, threadSpecs);
+    const runningSubagents = Object.values(threadRes.byTask).reduce(
+      (acc, b) => acc + Object.values(b).filter((t) => t?.status === "running").length,
+      0,
+    );
+    const liveThreads = {
+      coordinator: threadRes.coordinator,
+      byTask: threadRes.byTask,
+      activeCount: (threadRes.coordinator?.status === "running" ? 1 : 0) + runningSubagents,
+    };
 
     // Skill A/B runs
     const abDir = join(absPath, ".pstack-factory", "skill-ab");
@@ -883,9 +1356,9 @@ export class FactoryStore {
       skillAbRuns.sort((a, b) => (b.decidedAt ?? "").localeCompare(a.decidedAt ?? ""));
     }
 
-    const decisions = parseDecisionsTsv(join(absPath, ".pstack-factory", "decisions.tsv"));
-
-    const prePushPath = join(absPath, ".git", "hooks", "pre-push");
+    const prePushPath = isGitRepo
+      ? resolveGitHookPath(absPath, "pre-push")
+      : join(absPath, ".git", "hooks", "pre-push");
     const prePushExists = existsSync(prePushPath);
     const hasPrePushHook =
       prePushExists &&
@@ -901,7 +1374,9 @@ export class FactoryStore {
       isGitRepo,
       isDemo: Boolean(regEntry?.isDemo),
       branch,
+      headSha,
       mainSha,
+      aheadOfMain,
       mainVerifiedByReceipt,
       hasPrePushHook,
       hasCustomPrePushHook,
@@ -912,6 +1387,7 @@ export class FactoryStore {
       referenceCaseCount: parsedPrinciples.referenceCaseCount,
       goals,
       tasks,
+      liveThreads,
       queue,
       skillAbRuns,
       decisions,
@@ -919,6 +1395,10 @@ export class FactoryStore {
         coordinatorTasks: tasks.filter((t) => t.engine === "coordinator").length,
         featureTasks: tasks.filter((t) => t.engine === "feature").length,
         performanceTasks: tasks.filter((t) => t.engine === "performance").length,
+        activeTasks: tasks.filter((t) => t.stage === "building" || t.stage === "reviewing").length,
+        approvedTasks: tasks.filter((t) => t.stage === "admitted").length,
+        rejectedTasks: tasks.filter((t) => t.stage === "rejected").length,
+        archivedTasks: tasks.filter((t) => t.stage === "archived").length,
         pendingQueue: queue.pending.length,
         landedCommits: queue.landed.reduce((acc, b) => acc + b.commits.length, 0),
         evictedCommits: queue.rejected.length,

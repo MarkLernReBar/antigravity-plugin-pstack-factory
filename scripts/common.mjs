@@ -182,14 +182,97 @@ export function hmacSha256Hex(value, keyHex = getOrCreateSigningKey()) {
   return crypto.createHmac('sha256', Buffer.from(keyHex, 'hex')).update(text).digest('hex');
 }
 
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+const VALID_PLATFORMS = new Set(['linux', 'macos', 'windows']);
+
 export function runGit(repoDir, args, options = {}) {
   const out = execFileSync('git', args, {
     cwd: repoDir,
     encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
     stdio: ['pipe', 'pipe', 'pipe'],
     ...options,
   });
   return out.trim();
+}
+
+export function resolveGitHookPath(repoDir, hookName = 'pre-push') {
+  const absRepo = path.resolve(expandTilde(repoDir));
+  const safeHook = validateSlug(hookName, 'hook-name');
+  try {
+    const raw = runGit(absRepo, ['rev-parse', '--git-path', `hooks/${safeHook}`]);
+    if (raw) {
+      return path.isAbsolute(raw) ? raw : path.resolve(absRepo, raw);
+    }
+  } catch {
+    // Fallback for non-git or mock paths.
+  }
+  return path.join(absRepo, '.git', 'hooks', safeHook);
+}
+
+export function writeGitDiffToFile(repoDir, range, destFile) {
+  const absRepo = path.resolve(expandTilde(repoDir));
+  fs.mkdirSync(path.dirname(destFile), { recursive: true });
+  execFileSync('git', ['diff', `--output=${destFile}`, range], {
+    cwd: absRepo,
+    maxBuffer: GIT_MAX_BUFFER,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return destFile;
+}
+
+export function loadFactoryConfig(repoDir) {
+  const absRepo = path.resolve(expandTilde(repoDir));
+  const cfgPath = path.join(absRepo, '.pstack-factory', 'config.json');
+  const defaults = {
+    workspaceLinks: [],
+    postCherryPickCmd: null,
+    requiredPlatforms: ['linux', 'macos', 'windows'],
+    allowWeakReviewer: false,
+  };
+  if (!fs.existsSync(cfgPath)) return defaults;
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${cfgPath}: ${err.message}`);
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${cfgPath}: expected JSON object.`);
+  }
+  const workspaceLinks = Array.isArray(raw.workspaceLinks)
+    ? raw.workspaceLinks.map((x) => String(x).trim()).filter(Boolean)
+    : [];
+  let postCherryPickCmd = null;
+  if (raw.postCherryPickCmd !== undefined && raw.postCherryPickCmd !== null) {
+    if (
+      !Array.isArray(raw.postCherryPickCmd) ||
+      raw.postCherryPickCmd.length === 0 ||
+      !raw.postCherryPickCmd.every((x) => typeof x === 'string' && x.trim().length > 0)
+    ) {
+      throw new Error(`Invalid postCherryPickCmd in ${cfgPath}: expected non-empty argv string array.`);
+    }
+    postCherryPickCmd = raw.postCherryPickCmd.map((x) => x.trim());
+  }
+  let requiredPlatforms = ['linux', 'macos', 'windows'];
+  if (raw.requiredPlatforms !== undefined && raw.requiredPlatforms !== null) {
+    if (!Array.isArray(raw.requiredPlatforms) || raw.requiredPlatforms.length === 0) {
+      throw new Error(`Invalid requiredPlatforms in ${cfgPath}: expected non-empty array.`);
+    }
+    const dedup = Array.from(new Set(raw.requiredPlatforms.map((p) => String(p).trim().toLowerCase())));
+    for (const p of dedup) {
+      if (!VALID_PLATFORMS.has(p)) {
+        throw new Error(`Invalid platform "${p}" in ${cfgPath}. Expected linux, macos, or windows.`);
+      }
+    }
+    requiredPlatforms = dedup;
+  }
+  return {
+    workspaceLinks,
+    postCherryPickCmd,
+    requiredPlatforms,
+    allowWeakReviewer: Boolean(raw.allowWeakReviewer),
+  };
 }
 
 export function detectDefaultBranch(repoDir) {
@@ -260,12 +343,13 @@ export function computePatchId(repoDir, commitSha) {
   const patchText = execFileSync('git', ['show', '--format=email', '--binary', commitSha], {
     cwd: repoDir,
     encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
+    maxBuffer: GIT_MAX_BUFFER,
   });
   const out = execFileSync('git', ['patch-id', '--stable'], {
     cwd: repoDir,
     input: patchText,
     encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
   }).trim();
   const [patchId] = out.split(/\s+/);
   return patchId || sha256Hex(patchText);
@@ -275,12 +359,13 @@ export function computeRangePatchId(repoDir, baseSha, headSha) {
   const diffText = execFileSync('git', ['diff', '--binary', `${baseSha}..${headSha}`], {
     cwd: repoDir,
     encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
+    maxBuffer: GIT_MAX_BUFFER,
   });
   const out = execFileSync('git', ['patch-id', '--stable'], {
     cwd: repoDir,
     input: diffText,
     encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
   }).trim();
   const [patchId] = out.split(/\s+/);
   return patchId || sha256Hex(diffText);

@@ -5,11 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { computePatchId, runGit, sha256Hex, writeJsonAtomic } from '../scripts/common.mjs';
+import {
+  computePatchId,
+  resolveGitHookPath,
+  runGit,
+  sha256Hex,
+  writeJsonAtomic,
+} from '../scripts/common.mjs';
 import {
   adjudicateTask,
   buildReviewPacket,
   initTask,
+  pruneTaskWorkspaces,
+  reviseTask,
   validateSeatAssignment,
   verifyAdmissionTicket,
 } from '../scripts/task-pipeline.mjs';
@@ -912,5 +920,296 @@ test('factory-check confirms plugin manifest, links, and detects missing pstack 
     assert.ok(failed.pstackErrors.length >= 22);
   } finally {
     cleanupTemp(emptyPstack);
+  }
+});
+
+test('v0.4.0 weak-reviewer floor blocks flash_lite in reviewer seats and allows it on builderB', () => {
+  assert.throws(
+    () =>
+      validateSeatAssignment({
+        builderA: 'pro',
+        builderB: 'flash',
+        reviewer1: 'inherit',
+        reviewer2: 'flash_lite',
+      }),
+    /Weak reviewer seat violation/
+  );
+  // Moving flash_lite to builderB passes cleanly
+  const okSeats = validateSeatAssignment({
+    builderA: 'pro',
+    builderB: 'flash_lite',
+    reviewer1: 'inherit',
+    reviewer2: 'flash',
+  });
+  assert.equal(okSeats.builderB, 'flash_lite');
+  // Explicit override passes
+  const overridden = validateSeatAssignment(
+    { builderA: 'pro', builderB: 'flash', reviewer1: 'inherit', reviewer2: 'flash_lite' },
+    { allowWeakReviewer: true }
+  );
+  assert.equal(overridden.reviewer2, 'flash_lite');
+});
+
+test('v0.4.0 adjudicate enforces strict verdict schema & 0-10 score bounds without mutating decisions.tsv', () => {
+  const repoDir = makeTempGitRepo();
+  try {
+    const seats = { builderA: 'm1', builderB: 'm2', reviewer1: 'm3', reviewer2: 'm4' };
+    const m = initTask({ repoDir, taskId: 'schema-guard', engine: 'feature', seats, briefText: 'Test schema' });
+    fs.writeFileSync(path.join(m.wall.alphaWorktree, 'a.txt'), 'a\n', 'utf8');
+    runGit(m.wall.alphaWorktree, ['add', 'a.txt']);
+    runGit(m.wall.alphaWorktree, ['commit', '-m', 'a']);
+    fs.writeFileSync(path.join(m.wall.betaWorktree, 'b.txt'), 'b\n', 'utf8');
+    runGit(m.wall.betaWorktree, ['add', 'b.txt']);
+    runGit(m.wall.betaWorktree, ['commit', '-m', 'b']);
+    buildReviewPacket({ repoDir, taskId: 'schema-guard', deterministicOrder: false });
+
+    const taskDir = path.join(repoDir, '.pstack-factory', 'tasks', 'schema-guard');
+    const logPath = path.join(repoDir, '.pstack-factory', 'decisions.tsv');
+    const rowsBefore = fs.readFileSync(logPath, 'utf8').trim().split('\n').length;
+
+    const validR1 = {
+      reviewerSeat: 'reviewer1',
+      model: 'm3',
+      submissions: {
+        'submission-1': { status: 'PASS', score: 9, commandsRun: ['npm test'], blockingFindings: [], notes: 'ok' },
+        'submission-2': { status: 'PASS', score: 8, commandsRun: ['npm test'], blockingFindings: [], notes: 'ok' },
+      },
+      preferred: 'submission-1',
+    };
+    writeJsonAtomic(path.join(taskDir, 'verdict-reviewer-1.json'), validR1);
+
+    // 1. Missing status / custom keys (the step 7776 flash_lite bug)
+    writeJsonAtomic(path.join(taskDir, 'verdict-reviewer-2.json'), {
+      reviewerSeat: 'reviewer2',
+      model: 'm4',
+      submissions: {
+        'submission-1': { typecheck: 'ok', findings: [] },
+        'submission-2': { typecheck: 'ok', findings: [] },
+      },
+    });
+    assert.throws(() => adjudicateTask({ repoDir, taskId: 'schema-guard' }), /SCHEMA_ERROR.*invalid status/);
+
+    // 2. Out-of-range 0-100 score (the 96/10 bug)
+    writeJsonAtomic(path.join(taskDir, 'verdict-reviewer-2.json'), {
+      reviewerSeat: 'reviewer2',
+      model: 'm4',
+      submissions: {
+        'submission-1': { status: 'PASS', score: 96, commandsRun: ['npm test'], blockingFindings: [] },
+        'submission-2': { status: 'PASS', score: 88, commandsRun: ['npm test'], blockingFindings: [] },
+      },
+    });
+    assert.throws(() => adjudicateTask({ repoDir, taskId: 'schema-guard' }), /SCHEMA_ERROR.*0-10 scale/);
+
+    // 3. FAIL with empty blockingFindings
+    writeJsonAtomic(path.join(taskDir, 'verdict-reviewer-2.json'), {
+      reviewerSeat: 'reviewer2',
+      model: 'm4',
+      submissions: {
+        'submission-1': { status: 'FAIL', score: 4, commandsRun: ['npm test'], blockingFindings: [] },
+        'submission-2': { status: 'PASS', score: 8, commandsRun: ['npm test'], blockingFindings: [] },
+      },
+    });
+    assert.throws(() => adjudicateTask({ repoDir, taskId: 'schema-guard' }), /SCHEMA_ERROR.*empty blockingFindings/);
+
+    // Zero spurious rows written to decisions.tsv
+    const rowsAfter = fs.readFileSync(logPath, 'utf8').trim().split('\n').length;
+    assert.equal(rowsAfter, rowsBefore);
+  } finally {
+    cleanupTemp(repoDir);
+  }
+});
+
+test('v0.4.0 durable records, auto-pruning, workspaceLinks, large diff streaming, and surgical revise end-to-end', async () => {
+  const repoDir = makeTempGitRepo();
+  try {
+    // Configure workspaceLinks + create a gitignored .venv dir in parent repo
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.venv/\n', 'utf8');
+    runGit(repoDir, ['add', '.gitignore']);
+    runGit(repoDir, ['commit', '-m', 'ignore .venv']);
+    fs.mkdirSync(path.join(repoDir, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, '.venv', 'bin', 'tool'), 'echo ok\n', 'utf8');
+    writeJsonAtomic(path.join(repoDir, '.pstack-factory', 'config.json'), {
+      workspaceLinks: ['.venv'],
+    });
+
+    const seats = { builderA: 'm-a', builderB: 'm-b', reviewer1: 'm-r1', reviewer2: 'm-r2' };
+    const m1 = initTask({ repoDir, taskId: 'ui1-big', engine: 'performance', seats, briefText: 'Big bundle split' });
+
+    // Confirm .venv symlinked cleanly and git status remains clean inside builder clone
+    assert.equal(fs.existsSync(path.join(m1.wall.alphaWorktree, '.venv', 'bin', 'tool')), true);
+    assert.equal(runGit(m1.wall.alphaWorktree, ['status', '--porcelain']), '');
+
+    // Write >2 MiB diff to verify writeGitDiffToFile handles large diffs without ENOBUFS
+    const bigPayload = 'x'.repeat(2.2 * 1024 * 1024) + '\n';
+    fs.writeFileSync(path.join(m1.wall.alphaWorktree, 'bundle.js'), bigPayload, 'utf8');
+    fs.writeFileSync(path.join(m1.wall.alphaWorktree, 'bug.txt'), 'buggy\n', 'utf8');
+    runGit(m1.wall.alphaWorktree, ['add', 'bundle.js', 'bug.txt']);
+    runGit(m1.wall.alphaWorktree, ['commit', '-m', 'builder A big bundle with 1 defect']);
+
+    fs.writeFileSync(path.join(m1.wall.betaWorktree, 'alt.txt'), 'broken\n', 'utf8');
+    runGit(m1.wall.betaWorktree, ['add', 'alt.txt']);
+    runGit(m1.wall.betaWorktree, ['commit', '-m', 'builder B alt']);
+
+    buildReviewPacket({ repoDir, taskId: 'ui1-big', deterministicOrder: false });
+
+    const task1Dir = path.join(repoDir, '.pstack-factory', 'tasks', 'ui1-big');
+    const priv1Dir = path.join(repoDir, '.pstack-factory', 'private', 'tasks', 'ui1-big');
+    writeJsonAtomic(path.join(task1Dir, 'verdict-reviewer-1.json'), {
+      reviewerSeat: 'reviewer1',
+      model: 'm-r1',
+      submissions: {
+        'submission-1': {
+          status: 'FAIL',
+          score: 8,
+          commandsRun: ['pytest'],
+          blockingFindings: ['bug.txt has 2-line typo'],
+          notes: 'Otherwise clean',
+        },
+        'submission-2': {
+          status: 'FAIL',
+          score: 4,
+          commandsRun: ['pytest'],
+          blockingFindings: ['Missing bundle split'],
+        },
+      },
+    });
+    writeJsonAtomic(path.join(task1Dir, 'verdict-reviewer-2.json'), {
+      reviewerSeat: 'reviewer2',
+      model: 'm-r2',
+      submissions: {
+        'submission-1': { status: 'PASS', score: 9, commandsRun: ['pytest'], blockingFindings: [] },
+        'submission-2': { status: 'FAIL', score: 5, commandsRun: ['pytest'], blockingFindings: ['Incomplete'] },
+      },
+    });
+
+    const rej = adjudicateTask({ repoDir, taskId: 'ui1-big' });
+    assert.equal(rej.status, 'REJECTED');
+    assert.ok(rej.blockingFindings.some((f) => f.includes('2-line typo')));
+    // Auto-pruned builders & detached review checkout while keeping durable outcome.json & verdicts
+    assert.equal(fs.existsSync(path.join(task1Dir, 'builders')), false);
+    assert.equal(fs.existsSync(path.join(task1Dir, 'review', 'submission-1')), false);
+    assert.equal(fs.existsSync(path.join(priv1Dir, 'outcome.json')), true);
+    assert.equal(fs.existsSync(path.join(priv1Dir, 'verdict-reviewer-1.json')), true);
+    assert.equal(fs.existsSync(path.join(priv1Dir, 'brief.md')), true);
+
+    // Cross-round self-review blocked if original builder (m-a) is assigned as reviewer
+    assert.throws(
+      () =>
+        reviseTask({
+          repoDir,
+          fromTaskId: 'ui1-big',
+          submissionLabel: 'submission-1',
+          taskId: 'ui1-big-r2',
+          fixBriefText: 'Fix bug.txt typo',
+          mode: 'single',
+          seats: { builderA: 'm-fix', builderB: 'm-alt', reviewer1: 'm-a', reviewer2: 'm-r2' },
+        }),
+      /Cross-round self-review violation/
+    );
+
+    // Surgical revision in single mode seeded at submission-1 commit
+    const rev = reviseTask({
+      repoDir,
+      fromTaskId: 'ui1-big',
+      submissionLabel: 'submission-1',
+      taskId: 'ui1-big-r2',
+      fixBriefText: 'Fix bug.txt typo cleanly',
+      mode: 'single',
+      seats: { builderA: 'm-a', builderB: 'm-b', reviewer1: 'm-r1', reviewer2: 'm-r2' },
+    });
+    assert.equal(rev.parentTaskId, 'ui1-big');
+    assert.equal(rev.wall.betaWorktree, null);
+    assert.equal(fs.readFileSync(path.join(rev.wall.alphaWorktree, 'bug.txt'), 'utf8'), 'buggy\n');
+
+    fs.writeFileSync(path.join(rev.wall.alphaWorktree, 'bug.txt'), 'fixed\n', 'utf8');
+    runGit(rev.wall.alphaWorktree, ['add', 'bug.txt']);
+    runGit(rev.wall.alphaWorktree, ['commit', '-m', 'fix(bug): surgical 1-line fix']);
+
+    const { reviewPacket } = buildReviewPacket({ repoDir, taskId: 'ui1-big-r2' });
+    assert.equal(reviewPacket.submissions.length, 1);
+    assert.equal(reviewPacket.submissions[0].commitCount, 2);
+
+    const task2Dir = path.join(repoDir, '.pstack-factory', 'tasks', 'ui1-big-r2');
+    writeJsonAtomic(path.join(task2Dir, 'verdict-reviewer-1.json'), {
+      reviewerSeat: 'reviewer1',
+      model: 'm-r1',
+      submissions: {
+        'submission-1': { status: 'PASS', score: 9, commandsRun: ['pytest'], blockingFindings: [] },
+      },
+    });
+    writeJsonAtomic(path.join(task2Dir, 'verdict-reviewer-2.json'), {
+      reviewerSeat: 'reviewer2',
+      model: 'm-r2',
+      submissions: {
+        'submission-1': { status: 'PASS', score: 9, commandsRun: ['pytest'], blockingFindings: [] },
+      },
+    });
+
+    const adm = adjudicateTask({ repoDir, taskId: 'ui1-big-r2' });
+    assert.equal(adm.status, 'ADMITTED');
+    assert.equal(verifyAdmissionTicket(adm.admission, repoDir), true);
+
+    enqueueCommit({ repoDir, admissionPath: adm.durableAdmissionPath });
+    const landed = await processNextBatch({
+      repoDir,
+      runner: async ({ sha }) => ({
+        linux: { status: 'PASS', sha, exitCode: 0 },
+        macos: { status: 'PASS', sha, exitCode: 0 },
+        windows: { status: 'PASS', sha, exitCode: 0 },
+      }),
+    });
+    assert.equal(landed.landed.length, 1);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'bug.txt'), 'utf8'), 'fixed\n');
+  } finally {
+    cleanupTemp(repoDir);
+  }
+});
+
+test('v0.4.0 merge-queue supports non-main targetBranch, postCherryPickCmd, and custom requiredPlatforms', async () => {
+  const repoDir = makeTempGitRepo('main');
+  try {
+    // Switch to a feature recovery branch
+    runGit(repoDir, ['checkout', '-b', 'recovery-branch']);
+    fs.writeFileSync(path.join(repoDir, 'contract.json'), '{"batch":"init"}\n', 'utf8');
+    runGit(repoDir, ['add', 'contract.json']);
+    runGit(repoDir, ['commit', '-m', 'seed recovery branch']);
+
+    // Init queue first on default main (empty), then retarget to recovery-branch
+    initQueue({ repoDir });
+    const retargeted = initQueue({ repoDir, targetBranch: 'recovery-branch' });
+    assert.equal(retargeted.mainBranch, 'recovery-branch');
+
+    // Configure postCherryPickCmd + linux-only requiredPlatforms
+    const hookScript = path.join(repoDir, '.pstack-factory', 'regen-contract.mjs');
+    fs.writeFileSync(
+      hookScript,
+      'import fs from "node:fs"; fs.writeFileSync("contract.json", JSON.stringify({ batch: process.env.MQ_BATCH_ID, tasks: process.env.MQ_TASK_IDS }) + "\\n");\n',
+      'utf8'
+    );
+    writeJsonAtomic(path.join(repoDir, '.pstack-factory', 'config.json'), {
+      postCherryPickCmd: [process.execPath, hookScript],
+      requiredPlatforms: ['linux'],
+    });
+
+    const t1 = produceAdmittedTask(repoDir, 'rec-feat', 'feature', 'rec.txt', 'ok\n', {
+      baseRef: 'recovery-branch',
+    });
+    enqueueCommit({ repoDir, admissionPath: t1.admissionPath });
+
+    const res = await processNextBatch({
+      repoDir,
+      runner: async ({ sha, worktree }) => {
+        const contract = JSON.parse(fs.readFileSync(path.join(worktree, 'contract.json'), 'utf8'));
+        assert.equal(contract.tasks, 'rec-feat');
+        return { linux: { status: 'PASS', sha, exitCode: 0 } };
+      },
+    });
+    assert.equal(res.landed.length, 1);
+    assert.deepEqual(res.landed[0].requiredPlatforms, ['linux']);
+    assert.equal(fs.existsSync(path.join(repoDir, 'rec.txt')), true);
+    const landedContract = JSON.parse(fs.readFileSync(path.join(repoDir, 'contract.json'), 'utf8'));
+    assert.equal(landedContract.tasks, 'rec-feat');
+  } finally {
+    cleanupTemp(repoDir);
   }
 });
